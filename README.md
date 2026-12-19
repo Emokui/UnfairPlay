@@ -4,11 +4,11 @@
 <h1 align="center">UnfairPlay</h1>
 <p align="center">在 Mac 上查找 App Store 应用、下载历史版本，以及在本机解密和验证 IPA。</p>
 <p align="center">
-  <strong>1.5.8</strong> · Apple 芯片 Mac · 最低部署目标 macOS 14.0
+  <strong>1.6.2（本地构建）</strong> · Apple 芯片 Mac · 最低部署目标 macOS 14.0
 </p>
 <p align="center">
   <a href="https://github.com/Emokui/UnfairPlay/releases/latest"><strong>下载最新已发布版本</strong></a>
-  · <a href="UnfairPlayDesk/CHANGELOG.md#158">更新说明</a>
+  · <a href="UnfairPlayDesk/CHANGELOG.md">更新说明</a>
   · <a href="#从源码构建">从源码构建</a>
 </p>
 
@@ -46,7 +46,7 @@ cd UnfairPlayDesk
 ./build.sh
 ```
 
-构建会在仓库根目录生成 `UnfairPlay.app`。在同一项目目录运行 `./test.sh` 可执行回归测试，运行 `./package-dmg.sh` 可生成版本化的安装镜像。
+构建会在仓库根目录生成 `UnfairPlay-1.6.2.app`。本地构建与 GitHub 已发布版本独立。在同一项目目录运行 `./test.sh` 可执行回归测试，运行 `./package-dmg.sh` 可生成版本化的安装镜像。
 
 浏览 [界面与辅助工具](UnfairPlayDesk/Sources/)、[测试](UnfairPlayDesk/Tests/) 和 [Go 源码](UnfairPlayDesk/Vendor/)，或查看 [构建参数与 Go 测试说明](UnfairPlayDesk/README.md#编译与测试)。
 

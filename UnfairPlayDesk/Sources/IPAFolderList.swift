@@ -11,7 +11,12 @@ private enum IPAListFilter: String, CaseIterable {
 struct IPAFolderList: View {
     let folder: URL
     let revision: Int
-    @Binding var selection: [URL]
+    @Binding var chosen: IPASelection
+    @Binding var imports: IPAImportQueue
+    let changedSelection: () -> Void
+    private var selection: [URL] { chosen.files }
+    @ViewState private var observedFiles: [URL: IPAFileFact] = [:]
+    @ViewState private var retryUnknown = false
     let additionalFiles: [URL]
     @Binding var statuses: [URL: IPAStatusEntry]
     let profiles: [Profile]
@@ -25,13 +30,15 @@ struct IPAFolderList: View {
     let changeFolder: () -> Void
     let browse: () -> Void
     @ViewState private var listing: Listing?
+    @ViewState private var retry = 0
+    @ViewState private var slowRead = false
     @ViewState private var query = ""
     @ViewState private var filter: IPAListFilter = .all
 
     private struct Listing { let folder: URL; let result: Result<[URL], Error> }
 
     var body: some View {
-        let scan = IPAFolderScan(folder: folder, revision: revision, additionalFiles: additionalFiles, selection: selection)
+        let scan = IPAFolderScan(folder: folder, revision: revision &+ retry, additionalFiles: additionalFiles, selection: selection)
         let current = listing?.folder == folder ? listing?.result : nil
         let listedFiles = (try? current?.get()) ?? []
         var directoryFiles = Set(listedFiles)
@@ -51,21 +58,46 @@ struct IPAFolderList: View {
                 }
                 Spacer(minLength: 8)
                 Button("更改…", action: changeFolder).controlSize(.small)
-                Button("添加 IPA…", action: browse).controlSize(.small)
+                if !files.isEmpty {
+                    Button("添加 IPA…", action: browse).controlSize(.small)
+                }
             }.padding(16)
-            HStack(spacing: 16) {
-                HStack(spacing: 7) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                    TextField("应用、Bundle ID 或文件名", text: $query).textFieldStyle(.plain)
-                    if !query.isEmpty {
-                        Button { query = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
-                            .buttonStyle(.plain).help("清除筛选")
+            if current == nil {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(slowRead ? "等待系统打开文件夹，请检查访问提示或点「更改…」重新选择。" : "正在读取默认文件夹…")
+                }.font(.system(size: 12)).foregroundStyle(.secondary)
+                    .padding(.horizontal, 16).padding(.bottom, 12)
+                    .task(id: scan) {
+                        slowRead = false
+                        do { try await Task.sleep(for: .seconds(4)) } catch { return }
+                        guard !Task.isCancelled else { return }
+                        slowRead = true
+                        // Files added manually remain usable while the directory is pending.
+                        await scan.updateStatuses(for: external, cache: { statuses }, apply: { statuses = $0 })
                     }
-                }.font(.system(size: 11)).padding(8).background(DeskAppearance.background, in: RoundedRectangle(cornerRadius: 8))
-                Picker("文件状态", selection: $filter) {
-                    ForEach(IPAListFilter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }.pickerStyle(.segmented).labelsHidden().frame(width: 220)
-            }.padding(.horizontal, 16).padding(.bottom, 14)
+            } else if case .some(.failure(let error)) = current {
+                HStack(spacing: 8) {
+                    Label("无法读取默认文件夹", systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                    Text(error.localizedDescription).lineLimit(2).help(error.localizedDescription)
+                    Button("重试", action: retryListing).buttonStyle(.link)
+                }.font(.system(size: 12)).padding(.horizontal, 16).padding(.bottom, 12)
+            }
+            if !files.isEmpty {
+                HStack(spacing: 16) {
+                    HStack(spacing: 7) {
+                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                        TextField("应用、Bundle ID 或文件名", text: $query).textFieldStyle(.plain)
+                        if !query.isEmpty {
+                            Button { query = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
+                                .buttonStyle(.plain).help("清除筛选")
+                        }
+                    }.font(.system(size: 11)).padding(8).background(DeskAppearance.background, in: RoundedRectangle(cornerRadius: 8))
+                    Picker("文件状态", selection: $filter) {
+                        ForEach(IPAListFilter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }.pickerStyle(.segmented).labelsHidden().frame(width: 220)
+                }.padding(.horizontal, 16).padding(.bottom, 14)
+            }
             Divider()
             Group {
                 if !visible.isEmpty {
@@ -78,31 +110,55 @@ struct IPAFolderList: View {
                             }
                         }.padding(8)
                     }
-                } else if case .some(.failure(let error)) = current {
-                    DeskEmptyState(symbol: "folder.badge.questionmark", title: "无法读取默认下载文件夹", message: error.localizedDescription)
                 } else if !files.isEmpty {
                     DeskEmptyState(symbol: "magnifyingglass", title: "没有匹配的 IPA", message: "调整关键词或文件状态筛选。")
-                } else if current == nil {
-                    ProgressView().controlSize(.small)
                 } else {
-                    DeskEmptyState(symbol: "doc.zipper", title: "文件夹中没有 IPA", message: "可添加本机 IPA，或将文件拖到此处。")
+                    VStack(spacing: 14) {
+                        Image(systemName: "square.and.arrow.down").font(.system(size: 28, weight: .light))
+                            .foregroundStyle(DeskAppearance.accent).frame(width: 60, height: 60)
+                            .background(DeskAppearance.accent.opacity(0.09), in: RoundedRectangle(cornerRadius: 17))
+                        Text("将 IPA 拖到这里").font(.system(size: 16, weight: .semibold))
+                        Button("添加 IPA…", action: browse).buttonStyle(DeskPrimaryButtonStyle(compact: true))
+                    }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(RoundedRectangle(cornerRadius: 12).strokeBorder(DeskAppearance.accent.opacity(0.25),
+                            style: StrokeStyle(lineWidth: 1, dash: [6, 5]))).padding(18)
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
-            Divider()
-            HStack {
-                Label("也可以将 IPA 拖到这里", systemImage: "arrow.down.to.line").font(.caption).foregroundStyle(.secondary)
-                Spacer()
-                if !selection.isEmpty {
-                    Text("已选 \(selection.count) 份").font(.caption).foregroundStyle(.secondary)
-                    Button("取消选择") { selection = [] }.buttonStyle(.borderless).controlSize(.small)
-                }
-            }.padding(.horizontal, 16).padding(.vertical, 10)
+            if !files.isEmpty {
+                Divider()
+                HStack {
+                    Text("共 \(files.count) 份 IPA").font(.system(size: 11)).foregroundStyle(.secondary)
+                    if visible.count != files.count {
+                        Text("显示 \(visible.count) 份").foregroundStyle(.secondary)
+                        Button("重置筛选") { query = ""; filter = .all }.buttonStyle(.link)
+                    }
+                    Spacer()
+                    if !selection.isEmpty {
+                        let hidden = selectedFiles.subtracting(Set(visible)).count
+                        Text("已选 \(selection.count) 份").font(.system(size: 12, weight: .medium)).foregroundStyle(DeskAppearance.accent)
+                        if hidden > 0 { Text("含 \(hidden) 份未显示").foregroundStyle(.orange) }
+                        Button("取消选择") { chosen = IPASelection(); imports = IPAImportQueue() }.buttonStyle(.borderless).controlSize(.small)
+                    }
+                }.padding(.horizontal, 16).padding(.vertical, 10)
+            }
         }.deskCard().contentShape(Rectangle())
         .task(id: scan) {
+            let initial = chosen
             await scan.run(cache: { statuses },
                            listed: { listing = Listing(folder: folder, result: $0) },
-                           apply: { statuses = $0 })
+                           apply: { statuses = $0 }, retryUnknown: retryUnknown,
+                           observed: { facts in
+                               observedFiles = facts
+                               if initial == chosen, chosen.discardChanged(facts) { changedSelection() }
+                           })
+            if !Task.isCancelled { retryUnknown = false }
         }
+    }
+
+    private func retryListing() {
+        slowRead = false
+        listing = nil
+        retry &+= 1
     }
 
     private func matches(_ file: URL) -> Bool {
@@ -120,7 +176,7 @@ struct IPAFolderList: View {
 
     private func origin(_ file: URL) -> String? {
         guard let entry = statuses[file],
-              let source = downloads.first(where: { $0.url.standardizedFileURL == file && $0.stamp == entry.stamp }),
+              let source = downloads.first(where: { $0.url.standardizedFileURL == file && $0.matchesDownload(entry.stamp) }),
               let id = source.accountID else { return nil }
         return "下载档案 · " + (profiles.first { $0.id == id }?.name ?? "已删除档案")
     }
@@ -131,15 +187,24 @@ struct IPAFolderList: View {
                 Text(status.title).font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
                 Text("\(files.count)").font(.caption.monospacedDigit()).foregroundStyle(.tertiary)
                 Spacer()
+                if status == .unknown {
+                    Button("重新读取") { retryUnknown = true; retryListing() }.buttonStyle(.borderless).controlSize(.small)
+                }
                 if status == .encrypted {
-                    Button("全选未解密") { selection.append(contentsOf: files.filter { !selected.contains($0) }) }
+                    Button("全选未解密") {
+                        var next = chosen
+                        for file in files where !selected.contains(file) {
+                            if let stamp = statuses[file]?.stamp { next.add(file, stamp: stamp) }
+                        }
+                        chosen = next
+                    }
                         .buttonStyle(.borderless).controlSize(.small).disabled(files.allSatisfy { selected.contains($0) })
                 }
             }.padding(.horizontal, 10).padding(.top, 5)
             ForEach(files, id: \.self) { file in
                 HStack(spacing: 6) {
                     Button { toggle(file) } label: { fileRow(file, selected: selected.contains(file), external: external.contains(file)) }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.plain).deskHover().accessibilityAddTraits(selected.contains(file) ? .isSelected : [])
                     if let account = modelHint(file)?.account {
                         Button("切换") { switchAccount(account) }.controlSize(.small)
                             .disabled(!canSwitchAccount).padding(.trailing, 10)
@@ -154,9 +219,15 @@ struct IPAFolderList: View {
     }
 
     private func toggle(_ file: URL) {
-        let remaining = selection.filter { $0.standardizedFileURL != file }
-        if remaining.count != selection.count { selection = remaining }
-        else { selection.append(file) }
+        if chosen.stamps[file] != nil {
+            chosen.remove([file])
+            imports = IPAImportQueue()
+        } else if let stamp = statuses[file]?.stamp ?? observedFiles[file]?.stamp {
+            chosen.add(file, stamp: stamp)
+        } else {
+            changedSelection()
+            retryListing()
+        }
     }
 
     private func fileRow(_ file: URL, selected: Bool, external: Bool) -> some View {
@@ -173,18 +244,18 @@ struct IPAFolderList: View {
                     if let version = metadata?.version, !version.isEmpty { Text(version).font(.caption).foregroundStyle(.secondary) }
                 }
                 if let bundle = metadata?.bundleID, !bundle.isEmpty {
-                    Text(bundle).font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1)
+                    Text(bundle).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1)
                 }
                 HStack(spacing: 8) {
                     if let origin = origin(file) { Text(origin) }
                     if let hint = modelHint(file) { Text(hint.text) }
-                }.font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
-                Text(external ? file.path : file.lastPathComponent).font(.system(size: 9)).foregroundStyle(.tertiary)
+                }.font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                Text(external ? file.path : file.lastPathComponent).font(.system(size: 11)).foregroundStyle(.secondary)
                     .lineLimit(1).truncationMode(.middle)
             }
             Spacer(minLength: 6)
             if let size = metadata?.bytes {
-                Text(ByteCountFormatter.string(fromByteCount: size, countStyle: .file)).font(.system(size: 10)).foregroundStyle(.secondary).fixedSize()
+                Text(ByteCountFormatter.string(fromByteCount: size, countStyle: .file)).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize()
             }
             Image(systemName: selected ? "checkmark.circle.fill" : "circle")
                 .foregroundStyle(selected ? DeskAppearance.accent : Color.secondary.opacity(0.35))

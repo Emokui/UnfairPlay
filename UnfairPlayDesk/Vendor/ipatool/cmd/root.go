@@ -5,6 +5,7 @@ import (
 	"errors"
 	"reflect"
 
+	"github.com/majd/ipatool/v2/internal/progress"
 	"github.com/majd/ipatool/v2/pkg/appstore"
 	"github.com/spf13/cobra"
 	"github.com/thediveo/enumflag/v2"
@@ -16,6 +17,15 @@ var deskSessionFD = -1
 type contextKey string
 
 const interactiveKey contextKey = "interactive"
+
+func withProgressCounts(ctx context.Context, format OutputFormat) context.Context {
+	if format != OutputFormatJSON {
+		return ctx
+	}
+	return progress.WithCounts(ctx, func(phase, message string, completed, total int64) {
+		dependencies.Logger.Log().Str("phase", phase).Int64("completed", completed).Int64("total", total).Msg(message)
+	})
+}
 
 func rootCmd() *cobra.Command {
 	var (
@@ -38,7 +48,7 @@ func rootCmd() *cobra.Command {
 				return errors.New("desktop session channel requires fd 3 and a named profile")
 			}
 			ctx := context.WithValue(cmd.Context(), interactiveKey, !nonInteractive)
-			cmd.SetContext(ctx)
+			cmd.SetContext(withProgressCounts(ctx, format))
 			return initWithCommand(cmd)
 		},
 	}
@@ -55,6 +65,20 @@ func rootCmd() *cobra.Command {
 
 	cmd.PersistentFlags().IntVar(&deskSessionFD, "desk-session-fd", -1, "private desktop session channel")
 	_ = cmd.PersistentFlags().MarkHidden("desk-session-fd")
+	// Component preloading must never initialize a session or prompt for credentials.
+	cmd.AddCommand(&cobra.Command{
+		Use: "prepare-components", Hidden: true, Args: cobra.NoArgs,
+		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+			dependencies.Logger = newLogger(format, verbose)
+			if deskSessionFD != -1 || sessionProfile != "" {
+				return errors.New("component preparation does not use a session")
+			}
+			return nil
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return appstore.Prepare(progress.WithContext(withProgressCounts(cmd.Context(), format), newStageReporter()))
+		},
+	})
 	cmd.AddCommand(authCmd())
 	cmd.AddCommand(downloadCmd())
 	cmd.AddCommand(listPurchasesCmd())

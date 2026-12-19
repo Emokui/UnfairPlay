@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/avast/retry-go"
+	events "github.com/majd/ipatool/v2/internal/progress"
 	"github.com/majd/ipatool/v2/pkg/appstore"
 	"github.com/schollz/progressbar/v3"
 	"github.com/spf13/cobra"
@@ -140,7 +141,7 @@ func downloadCmdWithAppStore(appStore func() appstore.AppStore) *cobra.Command {
 				}
 
 				var progress *progressbar.ProgressBar
-				if interactive {
+				if interactive && events.Counter(cmd.Context()) == nil {
 					progress = progressbar.NewOptions64(1,
 						progressbar.OptionSetDescription("downloading"),
 						progressbar.OptionSetWriter(os.Stdout),

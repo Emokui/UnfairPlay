@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	events "github.com/majd/ipatool/v2/internal/progress"
 	"github.com/majd/ipatool/v2/internal/sap/assets"
 	apphttp "github.com/majd/ipatool/v2/pkg/http"
 	"github.com/schollz/progressbar/v3"
@@ -425,6 +426,10 @@ func (t *appstore) downloadFileAttempt(ctx context.Context, src, dst string, pro
 		return err
 	}
 
+	report := events.Counter(ctx)
+	if report != nil {
+		report("download", "正在下载应用", offset, total)
+	}
 	if complete {
 		return nil
 	}
@@ -452,6 +457,9 @@ func (t *appstore) downloadFileAttempt(ctx context.Context, src, dst string, pro
 		writer = io.MultiWriter(buffered, progress)
 	}
 
+	if report != nil {
+		writer = io.MultiWriter(writer, &downloadCounter{report: report, done: offset, total: total, last: time.Now()})
+	}
 	var body io.Reader = downloadBodyReader{res.Body}
 	if remaining >= 0 {
 		body = io.LimitReader(body, remaining)
@@ -471,7 +479,29 @@ func (t *appstore) downloadFileAttempt(ctx context.Context, src, dst string, pro
 		return fmt.Errorf("download is incomplete: %w", io.ErrUnexpectedEOF)
 	}
 
+	if report != nil {
+		if total < 0 {
+			total = offset + written
+		}
+		report("download", "正在下载应用", offset+written, total)
+	}
 	return nil
+}
+
+// Count resumed bytes too, and reserve 100% until the buffer has been flushed.
+type downloadCounter struct {
+	report      events.Counts
+	done, total int64
+	last        time.Time
+}
+
+func (c *downloadCounter) Write(p []byte) (int, error) {
+	c.done += int64(len(p))
+	if (c.total < 0 || c.done < c.total) && time.Since(c.last) >= 200*time.Millisecond {
+		c.report("download", "正在下载应用", c.done, c.total)
+		c.last = time.Now()
+	}
+	return len(p), nil
 }
 
 func fileName(app App, version string) string {

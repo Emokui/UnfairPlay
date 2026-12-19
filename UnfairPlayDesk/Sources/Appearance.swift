@@ -17,7 +17,7 @@ enum DeskAppearance {
                                   dark: NSColor(srgbRed: 0.125, green: 0.13, blue: 0.165, alpha: 1))
     static let surface = adaptive("deskSurface", light: .white,
                                   dark: NSColor(srgbRed: 0.16, green: 0.165, blue: 0.20, alpha: 1))
-    static let contentWidth: CGFloat = 780
+    static let contentWidth: CGFloat = 880
     @MainActor static func apply(_ preference: String) {
         let name: NSAppearance.Name? = preference == "dark" ? .darkAqua : preference == "light" ? .aqua : nil
         NSApp.appearance = name.flatMap { NSAppearance(named: $0) }
@@ -54,13 +54,16 @@ extension View {
 struct DeskPrimaryButtonStyle: ButtonStyle {
     var compact = false
     @Environment(\.isEnabled) private var enabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: compact ? 11 : 12, weight: .semibold))
             .padding(.horizontal, compact ? 13 : 18).padding(.vertical, compact ? 7 : 11)
-            .foregroundStyle(enabled ? Color.white : DeskAppearance.accent.opacity(0.35))
+            .foregroundStyle(enabled ? Color.white : Color.secondary)
             .background(enabled ? DeskAppearance.activeFill.opacity(configuration.isPressed ? 0.8 : 1) : DeskAppearance.accent.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
             .contentShape(RoundedRectangle(cornerRadius: 10))
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.975 : 1)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.1), value: configuration.isPressed)
     }
 }
 
@@ -79,30 +82,18 @@ struct DeskEmptyState: View {
     }
 }
 
-// Observe outside clicks without consuming events from buttons or text fields.
-struct OutsideClickMonitor: NSViewRepresentable {
-    var dismiss: () -> Void
-    func makeNSView(context: Context) -> ClickView { ClickView(dismiss: dismiss) }
-    func updateNSView(_ view: ClickView, context: Context) { view.dismiss = dismiss }
-    static func dismantleNSView(_ view: ClickView, coordinator: ()) { view.stop() }
-
-    final class ClickView: NSView {
-        var dismiss: () -> Void
-        private var monitor: Any?
-        init(dismiss: @escaping () -> Void) {
-            self.dismiss = dismiss
-            super.init(frame: .zero)
-            monitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
-                if let self, let window = self.window, event.window === window,
-                   !self.bounds.contains(self.convert(event.locationInWindow, from: nil)) {
-                    self.dismiss()
-                }
-                return event
-            }
-        }
-        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-        override func hitTest(_ point: NSPoint) -> NSView? { nil }
-        func stop() { if let monitor { NSEvent.removeMonitor(monitor) }; monitor = nil }
-        deinit { stop() }
+private struct DeskHover: ViewModifier {
+    @ViewState private var hovered = false
+    @Environment(\.accessibilityReduceMotion) private var reduce
+    @Environment(\.isEnabled) private var enabled
+    func body(content: Content) -> some View {
+        content.background(DeskAppearance.accent.opacity(hovered && enabled ? 0.075 : 0),
+                           in: RoundedRectangle(cornerRadius: 9))
+            .onHover { hovered = $0 }
+            .animation(reduce ? nil : .easeOut(duration: 0.12), value: hovered)
     }
+}
+
+extension View {
+    func deskHover() -> some View { modifier(DeskHover()) }
 }

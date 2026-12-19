@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import CoreFoundation
 
 struct CatalogApp: Decodable, Identifiable {
     let id: Int64
@@ -78,6 +79,18 @@ enum CatalogPurchaseStatus: Equatable {
     }
 }
 
+struct SearchQuery {
+    private(set) var draft = ""
+    var submitted = ""
+    var term: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
+    var editing: Bool { !submitted.isEmpty && term != submitted }
+
+    mutating func edit(_ value: String) {
+        draft = value
+        if term.isEmpty { submitted = "" }
+    }
+}
+
 @MainActor final class DownloadCatalog: ObservableObject {
     @Published var apps: [CatalogApp] = []
     @Published var searched = false
@@ -140,6 +153,32 @@ enum CatalogPurchaseStatus: Equatable {
         else { discardSearchResults() }
         country = code
     }
+    // Invalid drafts must never replace a valid selection.
+    @discardableResult
+    func applyVersion(_ draft: String) -> Bool {
+        let value = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard value.isEmpty || Self.numericID(value) else { return false }
+        selectedVersion = Self.canonicalID(value) ?? ""
+        metadataError = nil
+        return true
+    }
+
+    func filteredVersions(_ filter: String) -> [CatalogHistoryVersion] {
+        let term = filter.trimmingCharacters(in: .whitespacesAndNewlines)
+        if term.isEmpty { return versions }
+        let exactID = Self.canonicalID(term)
+        return versions.filter {
+            $0.id == exactID || $0.id.contains(term) || ($0.version.localizedCaseInsensitiveContains(term)) ||
+            details[$0.id]?.displayVersion.localizedCaseInsensitiveContains(term) == true
+        }
+    }
+
+    // A query is not a choice. Only an unambiguous match may change the ID.
+    func submittedVersion(in rows: [CatalogHistoryVersion]) -> String? {
+        if rows.count == 1 { return rows[0].id }
+        return rows.first { $0.id == selectedVersion }?.id
+    }
+
     var versionArguments: [String] {
         selectedVersion.isEmpty ? [] : ["--external-version-id", selectedVersion]
     }
@@ -165,6 +204,10 @@ enum CatalogPurchaseStatus: Equatable {
     }
     nonisolated static func country(forStoreFront storeFront: String?) -> String {
         StorefrontRegions.defaultCountry(for: storeFront)
+    }
+    nonisolated static func canonicalID(_ value: String) -> String? {
+        guard numericID(value), let number = UInt64(value) else { return nil }
+        return String(number)
     }
     nonisolated static func numericID(_ value: String) -> Bool {
         !value.isEmpty && value.utf8.allSatisfy { (48...57).contains($0) } && UInt64(value).map { $0 > 0 } == true
@@ -261,14 +304,16 @@ enum CatalogService {
         func text(_ row: [String: Any], _ keys: [String]) -> String {
             for key in keys {
                 if let value = row[key] as? String, !value.isEmpty { return value.trimmingCharacters(in: .whitespacesAndNewlines) }
-                if let value = row[key] as? NSNumber { return value.stringValue }
+                if let value = row[key] as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID() {
+                    return value.stringValue
+                }
             }
             return ""
         }
         var seen = Set<String>()
         return rows.compactMap { row in
-            let id = text(row, ["external_identifier", "versionId", "version_id", "id"])
-            guard DownloadCatalog.numericID(id), seen.insert(id).inserted else { return nil }
+            let rawID = text(row, ["external_identifier", "versionId", "version_id", "id"])
+            guard let id = DownloadCatalog.canonicalID(rawID), seen.insert(id).inserted else { return nil }
             let version = text(row, ["bundle_version", "version", "bundleShortVersionString"])
             return CatalogHistoryVersion(id: id, version: version.isEmpty ? "未知版本" : String(version.prefix(64)), date: text(row, ["created_at", "createTime", "updateTime", "date", "time"]))
         }.sorted { $0.id.compare($1.id, options: .numeric) == .orderedDescending }

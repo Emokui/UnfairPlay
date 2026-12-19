@@ -23,7 +23,7 @@ struct TaskDiagnostic {
     private var signalled = false
 
     var hasFailedResult: Bool {
-        result == "失败" || result == "已取消" || result == "启动失败"
+        result == "失败" || result == "部分完成" || result == "已取消" || result == "启动失败"
     }
 
     init(title: String, tool: String) {
@@ -31,7 +31,13 @@ struct TaskDiagnostic {
         self.tool = tool
     }
 
+    mutating func resume() {
+        result = "运行中"
+        elapsed = nil
+    }
+
     mutating func stage(_ name: String) {
+        if result == "成功" { resume() }
         guard stages.last?.name != name else { return }
         elapsed = nil
         stages.append(Stage(name: name, time: ProcessInfo.processInfo.systemUptime - uptime))
@@ -641,28 +647,26 @@ struct TaskDiagnostic {
         return output
     }
 
+    static func safeDetail(_ text: String, secrets: [String] = []) -> String {
+        redact(text, secrets: secrets)
+    }
+
     private static func redact(_ text: String, secrets: [String]) -> String {
         var result = decodePrintableASCIIUnicodeEscapes(text)
         for secret in secretVariants(for: secrets) {
             result = result.replacingOccurrences(of: secret, with: "[已隐藏]")
         }
-        let home = NSHomeDirectory()
-        if !home.isEmpty && home != "/" {
-            let escapedSlashHome = home.replacingOccurrences(of: "/", with: #"\/"#)
-            let homePatterns = [
-                NSRegularExpression.escapedPattern(for: escapedSlashHome) + #"(?=$|\\/|/|[\s\"'\\<>),;:])"#,
-                NSRegularExpression.escapedPattern(for: home) + #"(?=$|/|\\/|[\s\"'\\<>),;:])"#
-            ]
-            for pattern in homePatterns {
-                result = result.replacingOccurrences(of: pattern, with: "~", options: .regularExpression)
-            }
-            result = result.replacingOccurrences(of: #"~\/"#, with: "~/")
-        }
+        // Normalize JSON-escaped separators after replacing exact secret variants.
+        result = result.replacingOccurrences(of: #"\\+/"#, with: "/", options: .regularExpression)
         let replacements = [
-            (#"https?:(?://|\\/\\/)(?:\\/|[^\s\"'\\<>])+"#, "[URL]"),
-            (#"(?:\\/|/)Users(?:\\/|/)[^/\\\s\"'<>]+"#, "/Users/[用户]"),
+            // A header may contain spaces, quotes and multiple semicolon-separated values.
+            (#"(?i)\b((?:proxy-)?authorization|(?:set-)?cookie)(?:\\?["'])?[ \t]*[=:][^\r\n]*"#, "$1=[已隐藏]"),
+            (#"(?i)https?://(updates\.cdn-apple\.com|itunes\.apple\.com|api\.github\.com)(?=[/?#\s]|$)[^\s\"'<>\\]*"#, "$1"),
+            (#"(?i)https?://[^\s\"'<>\\]+"#, "[URL]"),
             (#"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"#, "[邮箱]"),
             (#"(?i)(password|passphrase|passwordtoken|token|authorization|cookie|verificationcode|dsid|appleid|apple_id)(?:\\\"|\"|')?\s*[=:]\s*(?:\\\"(?:\\\\\\\"|\\\\|\\[^\"\\]|[^\"\\])*\\\"|\"(?:\\.|[^\"\\])*\"|'[^']*'|[^\s,;\"'\\}]+)"#, "$1=[已隐藏]"),
+            // Stop before the error suffix, even when the filename contains spaces.
+            (#"(?i)(?:file://)?(?:/Users|~|/Volumes|/private|/var|/tmp)/[^\r\n\"'<>]*?(?=:[ \t]|：|\\?["'<>]|[\r\n]|$)"#, "[本地路径]"),
             (#"(?<![0-9])\+?[0-9]{10,15}(?![0-9])"#, "[编号]")
         ]
         for (pattern, replacement) in replacements {

@@ -34,20 +34,19 @@ enum Core {
         // Keep references when macOS denies access instead of reporting a missing file.
         return errno == ENOENT || errno == ENOTDIR
     }
-    static func recycleIPAs(_ files: [URL]) -> (removed: Set<String>, failures: [String]) {
+    static func recycleIPAs(_ files: [URL], expected: [String: FileStamp],
+                            move: (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) })
+        -> (removed: Set<String>, failures: [String]) {
         var removed = Set<String>()
         var failures: [String] = []
         for file in files {
-            if !isMissingFile(file) {
-                do { try FileManager.default.trashItem(at: file, resultingItemURL: nil) }
-                catch {
-                    if !isMissingFile(file) {
-                        failures.append("\(file.lastPathComponent) — \(error.localizedDescription)")
-                        continue
-                    }
-                }
+            let path = file.standardizedFileURL.path
+            if let issue = IPAFileFact.read(file).issue(expected: expected[path]) {
+                failures.append("\(file.lastPathComponent) — \(issue)，已跳过")
+                continue
             }
-            removed.insert(file.standardizedFileURL.path)
+            do { try move(file); removed.insert(path) }
+            catch { failures.append("\(file.lastPathComponent) — \(error.localizedDescription)") }
         }
         return (removed, failures)
     }
@@ -80,7 +79,7 @@ enum Core {
     }
     static func appID(_ value: String) -> String? {
         let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !text.isEmpty && text.allSatisfy(\.isASCII) && text.allSatisfy(\.isNumber), let n = Int64(text), n > 0 { return text }
+        if !text.isEmpty && text.allSatisfy(\.isASCII) && text.allSatisfy(\.isNumber), let n = Int64(text), n > 0 { return String(n) }
         guard let url = URL(string: text), url.scheme == "https", url.host == "apps.apple.com",
               let part = url.path.split(separator: "/").last, part.hasPrefix("id") else { return nil }
         return appID(String(part.dropFirst(2)))
@@ -269,7 +268,7 @@ enum Core {
             let text = line.trimmingCharacters(in: .whitespaces)
             return text.lowercased().hasPrefix("error:") ? String(text.dropFirst(6)).trimmingCharacters(in: .whitespaces) : nil
         }.first
-        return [title + "：未完成", hint, detail.map { String($0.prefix(650)) }]
+        return [title + "：未完成", hint, detail]
             .compactMap { $0 }.joined(separator: "\n\n")
     }
     static func hasLegacyKeychainSession(_ id: UUID) -> Bool {
@@ -283,6 +282,16 @@ enum Core {
         let status = SecItemCopyMatching(query as CFDictionary, nil)
         return status == errSecSuccess || status == errSecInteractionNotAllowed
     }
+    enum SessionAvailability: String {
+        case saved = "本地会话已保存"
+        case legacy = "旧版会话待首次使用时迁移"
+        case invalid = "本地会话文件异常"
+        case missing = "未找到本地会话文件"
+        case inaccessible = "无法读取本地会话状态"
+        var usable: Bool { self == .saved || self == .legacy }
+        var needsLogin: Bool { self == .missing || self == .invalid }
+    }
+
     static func localSessionStatus(
         accountID: UUID,
         canDownload: Bool,
@@ -291,6 +300,19 @@ enum Core {
         hasLegacyKeychainSession: (UUID) -> Bool = Core.hasLegacyKeychainSession
     ) -> String {
         guard canDownload else { return fallbackStatus }
+        return sessionAvailability(accountID: accountID, root: root, hasLegacyKeychainSession: hasLegacyKeychainSession).rawValue
+    }
+
+    static func sessionStamp(accountID: UUID, root: URL) -> FileStamp? {
+        let directory = root.appendingPathComponent("Sessions/\(accountID.uuidString.lowercased())")
+        guard (try? ordinaryDirectory(directory)) != nil,
+              let stamp = try? fileStamp(directory.appendingPathComponent("session-v1.enc")),
+              stamp.mode & S_IFMT == S_IFREG, stamp.size > 0 else { return nil }
+        return stamp
+    }
+
+    static func sessionAvailability(accountID: UUID, root: URL,
+                                    hasLegacyKeychainSession: (UUID) -> Bool = Core.hasLegacyKeychainSession) -> SessionAvailability {
         let sessionDir = root.appendingPathComponent("Sessions/\(accountID.uuidString.lowercased())")
         let encryptedSession = sessionDir.appendingPathComponent("session-v1.enc")
         do {
@@ -298,27 +320,34 @@ enum Core {
                 try ordinaryDirectory(sessionDir)
             }
             if let stamp = try fileStamp(encryptedSession) {
-                return (stamp.mode & S_IFMT) == S_IFREG && stamp.size > 0 ? "本地会话已保存" : "本地会话文件异常"
+                return (stamp.mode & S_IFMT) == S_IFREG && stamp.size > 0 ? .saved : .invalid
             }
             let legacyFile = sessionDir.appendingPathComponent("account")
             if let legacyStamp = try fileStamp(legacyFile),
                (legacyStamp.mode & S_IFMT) == S_IFREG && legacyStamp.size > 0 {
-                return "旧版会话待首次使用时迁移"
+                return .legacy
             }
             if hasLegacyKeychainSession(accountID) {
-                return "旧版会话待首次使用时迁移"
+                return .legacy
             }
-            return "未找到本地会话文件"
+            return .missing
         } catch {
-            return "无法读取本地会话状态"
+            return .inaccessible
         }
     }
     static func isMissingSession(in lowercaseError: String) -> Bool {
         (lowercaseError.contains("keyring") || lowercaseError.contains("failed to get account")) &&
             (lowercaseError.contains("not be found") || lowercaseError.contains("not found") || lowercaseError.contains("no such file"))
     }
-    static func errorHint(_ text: String) -> String {
+    static func errorHint(_ text: String, privileged: Bool = false) -> String {
         let value = text.lowercased()
+        if value.contains("updates.cdn-apple.com"), value.contains("connection refused"),
+           value.contains("dial tcp 127.0.0.1:443") || value.contains("dial tcp [::1]:443") {
+            return "下载 Apple 认证组件时连接到了本机，连接被拒绝。请检查 /etc/hosts、DNS 或代理是否拦截了 updates.cdn-apple.com，然后重新登录。"
+        }
+        if value.contains("tls handshake timeout") && (value.contains("updates.cdn-apple.com") || value.contains("remote image")) {
+            return "连接 Apple 组件服务器时 TLS 握手超时。请检查网络或代理后重试，已缓存的完整分块可继续使用。"
+        }
         if value.contains("read macos keychain item") { return "钥匙串读取未获授权，请在系统弹窗中允许访问后重试。" }
         if value.contains("cookie jar") || value.contains("cookiejar") {
             return "此账户的本地 Cookie 已损坏，请在账户菜单清除此账户登陆，再重新登录。"
@@ -345,7 +374,8 @@ enum Core {
         if value.contains("permission denied") || value.contains("operation not permitted") { return "文件或授权状态不可读取。请检查文件所有者、私有权限，以及系统授权是否完成。" }
         if value.contains("selector") || value.contains("enrollment") && value.contains("match") { return "IPA 与所选模型的账户授权状态不匹配，请选择对应账户的模型和 IPA。" }
         if value.contains("model") { return "模型缺失、无效或与 IPA 不匹配，请查看模型状态并重新校验、导入或初始化。" }
-        if value.contains("authorization") || value.contains("授权") { return "管理员授权未完成，请重试初始化；取消授权不会生成新模型。" }
+        // Login progress can mention Keychain authorization even when it succeeded.
+        if privileged && (value.contains("authorization") || value.contains("授权")) { return "管理员授权未完成，请重试初始化；取消授权不会生成新模型。" }
         return "请检查所选文件或账户后重试。"
     }
     static func isFilePermissionError(_ error: Error) -> Bool {

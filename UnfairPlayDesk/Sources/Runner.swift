@@ -26,6 +26,22 @@ enum InputPrompt: Hashable {
     }
 }
 
+struct ComponentStatus {
+    private(set) var lastSuccess: Date?
+    private(set) var ready = false
+    private(set) var failed = false
+    private(set) var detail: String?
+    private(set) var text = "尚未预下载"
+
+    mutating func finish(success: Bool, cancelled: Bool = false, hint: String? = nil) {
+        ready = success
+        failed = !success && !cancelled
+        detail = failed ? hint : nil
+        if success { lastSuccess = Date() }
+        text = success ? "组件已就绪" : (cancelled ? "准备已停止" : "组件准备未完成")
+    }
+}
+
 final class Runner: ObservableObject {
     private struct BatchFailureSnapshot {
         var diagnostic: TaskDiagnostic
@@ -43,6 +59,80 @@ final class Runner: ObservableObject {
     var canReply: Bool { inputPrompt != nil }
     @Published var hint: String?
     @Published var progress: Double?
+    @Published private(set) var downloadSize: String?
+    @Published private(set) var componentSteps: String?
+    private var componentFraction: Double?
+    @Published private(set) var componentsReady = false
+    @Published private(set) var awaitingResume = false
+    private var receivedCounters = false
+    var preparingComponents: Bool { busy && componentFraction != nil && !componentsReady }
+
+    var downloadActionLabel: String {
+        if awaitingResume { return "正在续传…" }
+        if downloadSize != nil { return percentage.map { "下载中 \($0)" } ?? "正在下载…" }
+        if preparingComponents { return percentage.map { "准备组件 \($0)" } ?? "准备组件…" }
+        if let percentage, !receivedCounters { return "处理中 \(percentage)" }
+        if title.contains("保存") { return "正在保存…" }
+        if saving || title.contains("整理") { return "正在整理…" }
+        return "正在准备…"
+    }
+
+    var percentage: String? {
+        guard let progress else { return nil }
+        let value = progress >= 1 ? 100 : min(99, Int((progress * 100).rounded()))
+        return "\(value)%"
+    }
+
+    private func updateProgress(_ phase: String, _ json: [String: Any]) {
+        func counter(_ key: String) -> Double? {
+            guard let value = json[key] as? Double, value.isFinite,
+                  value >= -1, value < Double(Int64.max) else { return nil }
+            return value
+        }
+        let done = counter("completed").map { max(0, $0) }
+        let total = counter("total")
+        let reconnecting = title.contains("续传") || title.contains("重试") || title.contains("中断")
+            || (awaitingResume && (title.contains("连接") || title.contains("等待")))
+        if phase == "stage", downloadSize != nil, reconnecting {
+            if !awaitingResume, let last = downloadSize { downloadSize = "上次 " + last }
+            awaitingResume = true
+            return
+        }
+        awaitingResume = false
+        downloadSize = nil
+        if phase == "components" {
+            if let done, let total, total > 0 {
+                receivedCounters = true
+                progress = min(1, max(0, done / total))
+                componentSteps = "\(Int(done))/\(Int(total))"
+                componentFraction = done < total ? progress : nil
+                componentsReady = done >= total
+            } else if componentFraction == nil {
+                receivedCounters = false
+                progress = nil
+            }
+            return
+        }
+        // Indexing, network speed and retries are details within the current step.
+        if let componentFraction, phase == "transfer" || phase == "stage" {
+            progress = componentFraction
+            return
+        }
+        componentFraction = nil
+        progress = nil
+        receivedCounters = false
+        guard phase != "stage", let done, let total else { return }
+        receivedCounters = total > 0 || phase == "download"
+        if total > 0 { progress = min(1, max(0, done / total)) }
+        if phase == "download" {
+            let received = ByteCountFormatter.string(fromByteCount: Int64(done), countStyle: .file)
+            let size = total > 0 ? ByteCountFormatter.string(fromByteCount: Int64(total), countStyle: .file) : nil
+            downloadSize = size.map { "\(received) / \($0)" } ?? "已下载 \(received)"
+            title = "正在下载 IPA"
+        } else if total > 0 {
+            title += " (\(Int(done))/\(Int(total)))"
+        }
+    }
     @Published var currentLine = ""
     var output = ""
     private var diagnostic: TaskDiagnostic?
@@ -95,6 +185,8 @@ final class Runner: ObservableObject {
         diagnostic = TaskDiagnostic(title: title, tool: url.lastPathComponent)
         diagnosticSecrets = []
         diagnosticPhase = ""
+        componentFraction = nil; componentSteps = nil; downloadSize = nil
+        componentsReady = false; awaitingResume = false; receivedCounters = false
         diagnostic?.stage("校验应用组件")
         let token = generation
         self.title = title; hint = nil; log = ""; output = ""; currentLine = ""; progress = nil; progressBuffer = ""; pendingBytes = Data(); pendingCR = false; submittedPromptLine = nil
@@ -160,12 +252,18 @@ final class Runner: ObservableObject {
                 let ok = process.terminationStatus == 0 && !self.cancelled
                 self.diagnostic?.finish(self.cancelled ? "已取消" : ok ? "成功" : "失败",
                                         exitStatus: process.terminationStatus, signalled: process.terminationReason == .uncaughtSignal)
+                if ok && self.holdsCompletion { self.diagnostic?.resume() }
                 self.updateCompletionState()
                 self.inputPrompt = nil; self.master = -1
                 self.outputHandle = nil; self.process = nil; self.sessionKeyChannel = nil
                 self.title = self.cancelled ? "操作已取消" : ok ? "操作完成" : "操作失败"
-                self.hint = ok || self.cancelled ? nil : Core.errorHint(self.output)
-                if ok { self.progress = 1 }
+                self.hint = ok || self.cancelled ? nil : Core.errorHint(self.output, privileged: self.privileged)
+                self.downloadSize = nil; self.componentFraction = nil
+                self.awaitingResume = false
+                if ok && self.holdsCompletion {
+                    self.progress = nil
+                    self.title = "正在完成任务"
+                } else if ok { self.progress = 1 }
                 else if !self.cancelled { self.captureBatchFailure(itemTitle: itemTitle) }
                 let callback = self.finished; self.finished = nil
                 callback?(ok)
@@ -208,9 +306,10 @@ final class Runner: ObservableObject {
     }
     func append(_ chunk: String) {
         let clean = chunk.replacingOccurrences(of: "\u{1B}\\[[0-9;]*[a-zA-Z]", with: "", options: .regularExpression)
-        var structuredProgress = false
+        // Include a partial progress line split between two pipe reads.
+        var textProgress = pendingCR || currentLine.count > 64 ? clean : currentLine + clean
         progressBuffer += clean
-        while let end = progressBuffer.firstIndex(of: "\n") {
+        while let end = progressBuffer.firstIndex(where: { $0 == "\n" || $0 == "\r\n" }) {
             let line = String(progressBuffer[..<end])
             progressBuffer.removeSubrange(...end)
             if let start = line.firstIndex(of: "{"),
@@ -219,17 +318,18 @@ final class Runner: ObservableObject {
                let message = json["message"] as? String,
                json["phase"] != nil || message.hasPrefix("正在") || message.hasPrefix("首次准备：") || message.hasPrefix("已提取认证组件") || message == "已复用认证组件缓存" || message == "认证组件准备完成，正在验证 Apple 账户" {
                 title = message
+                if message == "已复用认证组件缓存" || message.hasPrefix("认证组件准备完成") {
+                    componentsReady = true
+                    progress = nil
+                    componentFraction = nil
+                }
                 if let phase = json["phase"] as? String {
                     if phase == "stage" || phase != diagnosticPhase { diagnostic?.stage(message) }
                     diagnosticPhase = phase
                 } else { diagnostic?.stage(message) }
                 if let phase = json["phase"] as? String {
-                    structuredProgress = true
-                    if let done = json["completed"] as? Double, let total = json["total"] as? Double, total > 0 {
-                        progress = min(1, max(0, done / total))
-                        title += " (\(Int(done))/\(Int(total)))"
-                    } else { progress = nil }
-                    if phase == "stage" { progress = nil }
+                    textProgress = progressBuffer
+                    updateProgress(phase, json)
                 }
             }
         }
@@ -256,7 +356,13 @@ final class Runner: ObservableObject {
         if let prompt, submittedPromptLine == nil {
             title = prompt == .verificationChoice ? "等待确认登录" : "等待输入" + prompt.title
         }
-        if !structuredProgress, let range = clean.range(of: #"([0-9]{1,3})%"#, options: [.regularExpression, .backwards]), let number = Double(clean[range].dropLast()) { progress = min(number / 100, 1) }
+        if clean.contains("%"), !receivedCounters, !awaitingResume,
+           let range = textProgress.range(of: #"(?m)(?:^|[\r\n])[ \t]*(?:(?:downloading|下载中)[ \t]+)?[0-9]{1,3}%"#,
+                                          options: [.regularExpression, .backwards, .caseInsensitive]),
+           let number = Double(textProgress[range].dropLast().split(whereSeparator: { !$0.isNumber }).last ?? ""),
+           number <= 100 {
+            progress = number / 100
+        }
     }
     func reply(_ value: String) {
         guard canReply, master >= 0 else { return }
@@ -275,6 +381,25 @@ final class Runner: ObservableObject {
         case nil: break
         }
     }
+    @MainActor func trashFiles(_ files: [URL], expected: [String: Core.FileStamp],
+                               move: ((URL) throws -> Void)? = nil)
+        async -> Result<(removed: Set<String>, failures: [String]), Error> {
+        let result = await fileWork("正在将 IPA 移到废纸篓…") {
+            if let move { return Core.recycleIPAs(files, expected: expected, move: move) }
+            return Core.recycleIPAs(files, expected: expected)
+        }
+        if case .success(let outcome) = result {
+            let count = outcome.removed.count
+            let summary = "已移走 \(count) 份，未移走 \(outcome.failures.count) 份"
+            let status = outcome.failures.isEmpty ? "成功" : (count == 0 ? "失败" : "部分完成")
+            diagnostic?.stage(summary)
+            diagnostic?.finish(status)
+            title = summary
+            output = ([summary] + outcome.failures).joined(separator: "\n")
+        }
+        return result
+    }
+
     @MainActor func fileWork<T>(_ title: String, preserveFailure: Bool = false, operation: @escaping () throws -> T) async -> Result<T, Error> {
         let hadPriorFailure = busy && diagnostic?.hasFailedResult == true
         let previousTitle = self.title
@@ -285,6 +410,7 @@ final class Runner: ObservableObject {
             diagnosticSecrets = []
             output = ""; log = ""
         }
+        if holdsCompletion && !preserveFailure { diagnostic?.resume() }
         diagnostic?.stage(title)
         busy = true; saving = true; inputPrompt = nil; self.title = title; progress = nil
         if !(preserveFailure && hadPriorFailure) { hint = nil }
@@ -297,8 +423,8 @@ final class Runner: ObservableObject {
                 self.title = previousTitle
                 self.hint = previousHint
             } else {
-                self.title = "操作完成"
-                diagnostic?.finish("成功")
+                self.title = holdsCompletion ? "正在完成任务" : "操作完成"
+                if !holdsCompletion { diagnostic?.finish("成功") }
             }
         case .failure(let error):
             self.title = "操作失败"
@@ -319,6 +445,8 @@ final class Runner: ObservableObject {
         batchFailure = nil
         diagnosticSecrets = []
         diagnosticPhase = ""
+        componentFraction = nil; componentSteps = nil; downloadSize = nil
+        componentsReady = false; awaitingResume = false; receivedCounters = false
         output = ""; log = ""; currentLine = ""
         cancelled = false; privileged = false; saving = false; inputPrompt = nil; progress = nil; hint = nil
         busy = true
@@ -372,8 +500,17 @@ final class Runner: ObservableObject {
         holdsCompletion = false
         updateCompletionState()
     }
+    @MainActor func abandonSave() {
+        title = "已放弃保存结果"
+        diagnostic?.finish("已取消")
+    }
+
     @MainActor func finishCompletion() {
         guard holdsCompletion else { return }
+        if diagnostic?.result == "运行中" {
+            diagnostic?.finish(cancelled ? "已取消" : "成功")
+            if title == "正在完成任务" { title = cancelled ? "操作已取消" : "操作完成" }
+        }
         holdsCompletion = false
         updateCompletionState()
     }
@@ -389,9 +526,13 @@ final class Runner: ObservableObject {
     }
     func recordStage(_ title: String) {
         self.title = title
-        progress = nil
+        progress = nil; downloadSize = nil; componentFraction = nil; awaitingResume = false; receivedCounters = false
         diagnostic?.stage(title)
     }
+    func safeDetail(_ text: String) -> String {
+        TaskDiagnostic.safeDetail(text, secrets: diagnosticSecrets + (batchFailure?.secrets ?? []))
+    }
+
     func diagnosticReport(detail: String) -> String {
         if let failure = batchFailure, diagnostic?.hasFailedResult != true {
             var mergedSecrets = failure.secrets

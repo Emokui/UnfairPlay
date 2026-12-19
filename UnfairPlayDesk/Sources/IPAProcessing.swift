@@ -3,15 +3,52 @@ import AppKit
 import UniformTypeIdentifiers
 
 extension ContentView {
-    func addInputIPAs(_ files: [URL]) {
-        var known = Set(inputIPAs)
-        let newFiles = files.filter { $0.isFileURL && $0.pathExtension.lowercased() == "ipa" }
-            .map(\.standardizedFileURL)
-            .filter { !Core.isMissingFile($0) && known.insert($0).inserted }
-        guard !newFiles.isEmpty else { return }
-        inputIPAs.append(contentsOf: newFiles)
-        var added = Set(manuallyAddedIPAs)
-        manuallyAddedIPAs.append(contentsOf: newFiles.filter { added.insert($0).inserted })
+    func acceptDroppedFiles(_ providers: [NSItemProvider]) -> Bool {
+        guard !providers.isEmpty else { return false }
+        let ticket = imports.begin()
+        let group = DispatchGroup()
+        var urls = [URL?](repeating: nil, count: providers.count)
+        for (index, provider) in providers.enumerated() {
+            group.enter()
+            _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                DispatchQueue.main.async {
+                    urls[index] = url
+                    group.leave()
+                }
+            }
+        }
+        group.notify(queue: .main) {
+            addInputIPAs(urls.compactMap { $0 }, requested: providers.count, ticket: ticket)
+        }
+        return true
+    }
+
+    func addInputIPAs(_ files: [URL], requested: Int? = nil, ticket: UUID? = nil) {
+        let id = ticket ?? imports.begin()
+        Task { @MainActor in
+            let batch = await Task.detached(priority: .userInitiated) {
+                IPAImportQueue.Batch.inspect(files, requested: requested ?? files.count)
+            }.value
+            guard page == .decrypt else { return }
+            let batches = imports.finish(id, batch)
+            guard !batches.isEmpty else { return }
+            let items = batches.flatMap(\.items)
+            var next = selectedIPAs
+            var added: [URL] = []
+            for (url, stamp) in items where next.add(url, stamp: stamp) { added.append(url) }
+            selectedIPAs = next
+            var imported = Set(manuallyAddedIPAs)
+            manuallyAddedIPAs.append(contentsOf: added.filter { imported.insert($0).inserted })
+            refreshIPAReferences()
+            let invalid = batches.reduce(0) { $0 + $1.requested } - items.count
+            let duplicate = items.count - added.count
+            let reasons = [invalid > 0 ? "\(invalid) 份非 IPA 或不可读" : nil,
+                           duplicate > 0 ? "\(duplicate) 份已选中" : nil].compactMap { $0 }
+            let message = "已添加 \(added.count) 份 IPA"
+            if runner.busy && !reasons.isEmpty { noticeText = ([message] + reasons).joined(separator: " · ") }
+            else { showCompletion(message, detail: reasons.isEmpty ? nil : reasons.joined(separator: " · "),
+                                  symbol: added.isEmpty ? "info.circle" : "checkmark.circle.fill") }
+        }
     }
 
     func addIPAsFromPicker() {
@@ -26,21 +63,37 @@ extension ContentView {
     func trashSelectedIPAs() {
         guard !runner.busy else { return }
         refreshIPAReferences()
-        let files = inputIPAs
-        guard !files.isEmpty else { return }
+        let snapshot = selectedIPAs
+        guard !snapshot.files.isEmpty else { return }
+        Task { @MainActor in
+            let facts = await snapshot.checkedFacts()
+            guard !runner.busy, page == .decrypt, selectedIPAs == snapshot else { return }
+            guard !selectedIPAs.discardChanged(facts), snapshot.expected.count == snapshot.files.count else {
+                ipaFolderRevision += 1
+                selectionChangedNotice()
+                return
+            }
+            confirmSelectedTrash(snapshot.files, expected: snapshot.expected)
+        }
+    }
+
+    private func confirmSelectedTrash(_ files: [URL], expected: [String: Core.FileStamp]) {
         let confirmation = NSAlert()
         confirmation.alertStyle = .warning
         confirmation.messageText = "将选中的 \(files.count) 份 IPA 移到废纸篓？"
-        if let file = files.first, files.count == 1 { confirmation.informativeText = file.lastPathComponent }
+        confirmation.informativeText = files.prefix(5).map(\.path).joined(separator: "\n")
+            + (files.count > 5 ? "\n另有 \(files.count - 5) 份文件" : "")
         confirmation.addButton(withTitle: "取消")
         confirmation.addButton(withTitle: "移到废纸篓")
         guard confirmation.runModal() == .alertSecondButtonReturn else { return }
 
         Task { @MainActor in
-            let outcome = await runner.fileWork("正在将 IPA 移到废纸篓…") { Core.recycleIPAs(files) }
+            guard !runner.busy, inputIPAs == files, selectedIPAs.expected == expected else { return }
+            let outcome = await runner.trashFiles(files, expected: expected)
             switch outcome {
             case .success(let (removed, failures)):
-                inputIPAs.removeAll { removed.contains($0.path) }
+                manuallyAddedIPAs.removeAll { removed.contains($0.path) }
+                selectedIPAs.remove(Set(files.filter { removed.contains($0.path) }))
                 recentIPAOutputs.removeAll { removed.contains($0.path) }
                 let remainingDownloads = downloadedIPAs.filter { !removed.contains($0.id) }
                 if remainingDownloads.count != downloadedIPAs.count {
@@ -62,15 +115,16 @@ extension ContentView {
         guard !runner.busy, store.canUseSelected, store.modelReady,
               let model = store.profileURL, let accountID = store.selected else { return }
         refreshIPAReferences()
+        let snapshot = selectedIPAs
         let inputs = verifyOnly ? inputIPAs : decryptableIPAs
         guard let first = inputs.first else { return }
         let batch = inputs.count > 1
-        let automatic = saveIPAsDirectly
+        let automatic = saveProcessedIPAsDirectly
 
         let destination: URL?
         if verifyOnly {
             destination = nil
-        } else if saveIPAsDirectly {
+        } else if saveProcessedIPAsDirectly {
             guard let folder = downloadDirectory() else { return }
             destination = folder
         } else if batch {
@@ -103,6 +157,7 @@ extension ContentView {
         }
 
         Task { @MainActor in
+            guard selectedIPAs == snapshot, store.selected == accountID else { return }
             guard let batchToken = runner.beginBatch(verifyOnly ? "正在验证 IPA" : "正在解密 IPA") else { return }
             completionNotice = nil
             var completed = 0
@@ -117,6 +172,12 @@ extension ContentView {
                 if batch { ipaBatchPosition = "\(index + 1)/\(inputs.count)" }
                 runner.recordStage("正在准备 \(input.lastPathComponent)")
                 do {
+                    let fact = await Task.detached(priority: .userInitiated) { IPAFileFact.readable(input) }.value
+                    if runner.cancelled { cancelled = true; break }
+                    guard fact.issue(expected: snapshot.stamps[input]) == nil else {
+                        if selectedIPAs.stamps[input] == snapshot.stamps[input] { selectedIPAs.remove([input]) }
+                        throw DeskError("所选文件已变化或不可读，请核对后重新选择。")
+                    }
                     let target = try destination.map {
                         if batch || automatic { return try unusedDecryptedTarget(for: input, in: $0) }
                         return try Core.OutputTarget($0)

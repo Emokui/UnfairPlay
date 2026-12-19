@@ -2,75 +2,125 @@ import SwiftUI
 import AppKit
 
 extension ContentView {
-    var downloadView: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            if showAppDetails, let id = Core.appID(appLink) {
-                HStack {
-                    Button(action: returnToSearch) { Label("搜索结果", systemImage: "chevron.left") }
-                        .buttonStyle(.plain).foregroundStyle(DeskAppearance.accent)
-                    Spacer()
-                    if catalog.busy { ProgressView().controlSize(.small) }
-                    downloadsButton(compact: true)
-                }.font(.system(size: 12))
-                versionBrowser(id)
-            } else {
-                HStack(spacing: 10) {
-                    catalogSearchBar
-                    downloadsButton(compact: false)
-                }
-                if let error = catalog.error {
-                    Label(error, systemImage: "exclamationmark.circle")
-                        .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                }
-                if catalog.apps.isEmpty {
-                    VStack(spacing: 10) {
-                        DeskEmptyState(symbol: catalog.searched ? "magnifyingglass" : "square.grid.2x2", title: catalog.searched ? "没有找到应用" : "",
-                                       message: catalog.searched ? "换个名称或搜索地区再试试。" : "输入名称、Bundle ID、App ID 或链接，\n无需登录即可浏览应用与版本记录。")
-                        if let id = Core.appID(catalogQuery) {
-                            Button("直接使用 App ID \(id)") { openCatalogApp(id) }.buttonStyle(.borderless).padding(.bottom, 30)
-                        }
-                    }.frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else { catalogResults }
-            }
-        }.padding(.bottom, 24)
-            .frame(maxWidth: DeskAppearance.contentWidth, maxHeight: .infinity, alignment: .topLeading)
-            .frame(maxWidth: .infinity)
-            .onChange(of: catalog.source) {
-                guard showAppDetails else { return }
-                catalog.clearVersions()
-                loadVersions()
-            }
-            .onAppear {
-                syncAccountRegion()
-                resumeCatalog()
-            }
-            .onDisappear { catalog.cancel() }
+    func focusSearch() {
+        DispatchQueue.main.async { searchFocus = showAppDetails ? .filter : .query }
     }
+
+    var downloadView: some View {
+        ZStack {
+            if showAppDetails, let id = Core.appID(appLink) {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Button(action: returnToSearch) { Label("搜索结果", systemImage: "chevron.left") }
+                            .buttonStyle(.plain).foregroundStyle(DeskAppearance.accent)
+                            .keyboardShortcut("[", modifiers: .command)
+                        Spacer()
+                        if catalog.busy { ProgressView().controlSize(.small) }
+                        downloadsButton(compact: true)
+                    }.font(.system(size: 12))
+                    versionBrowser(id)
+                }.transition(reduceMotion ? .identity : .opacity.combined(with: .offset(x: 24)))
+            } else {
+                searchPage.transition(reduceMotion ? .identity : .opacity.combined(with: .offset(x: -18)))
+            }
+        }
+        .animation(smooth, value: showAppDetails)
+        .clipped().padding(.bottom, 20)
+        .frame(maxWidth: DeskAppearance.contentWidth, maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity)
+        .background {
+            Button("查找", action: focusSearch).keyboardShortcut("f", modifiers: .command)
+                .frame(width: 0, height: 0).clipped().accessibilityHidden(true)
+        }
+        .onChange(of: catalog.source) {
+            guard showAppDetails else { return }
+            catalog.versions = []; catalog.versionsLoaded = false
+            loadVersions()
+        }
+        .onAppear { syncAccountRegion(); resumeCatalog() }
+        .onDisappear { catalog.cancel(); showVersionEntry = false }
+    }
+
+    private var editingQuery: Bool {
+        query.editing
+    }
+
+    private var searchPage: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 10) {
+                catalogSearchBar
+                downloadsButton(compact: false)
+            }
+            if editingQuery {
+                DeskEmptyState(symbol: "magnifyingglass", title: "搜索 App Store", message: "按回车搜索当前关键词。")
+            } else if let error = catalog.error {
+                DeskEmptyState(symbol: "wifi.exclamationmark", title: "暂时无法搜索", message: error)
+                Button("重新搜索", action: searchApps).frame(maxWidth: .infinity)
+            } else if catalog.busy {
+                ProgressView("正在搜索 \(query.submitted)…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if catalog.apps.isEmpty {
+                VStack(spacing: 10) {
+                    DeskEmptyState(symbol: catalog.searched ? "magnifyingglass" : "square.grid.2x2",
+                                   title: catalog.searched ? "没有找到应用" : "搜索 App Store",
+                                   message: catalog.searched ? "试试其他关键词或商店地区。" : "按 ⌘F 开始搜索，无需登录即可浏览版本记录。")
+                    if let id = Core.appID(query.draft) {
+                        Button("直接使用 App ID \(id)") { openCatalogApp(id) }.buttonStyle(.borderless).padding(.bottom, 30)
+                    }
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else { catalogResults }
+        }
+        .onKeyPress(.downArrow) { moveResult(1) }
+        .onKeyPress(.upArrow) { moveResult(-1) }
+        .onKeyPress(.return) {
+            guard !editingQuery, searchFocus == .results, let id = resultFocusID, catalog.apps.contains(where: { $0.id == id }) else { return .ignored }
+            openCatalogApp(String(id))
+            return .handled
+        }
+    }
+
+    private func moveResult(_ delta: Int) -> KeyPress.Result {
+        guard !editingQuery, !catalog.apps.isEmpty, searchFocus == .query || searchFocus == .results else { return .ignored }
+        let current = catalog.apps.firstIndex { $0.id == resultFocusID } ?? (delta > 0 ? -1 : catalog.apps.count)
+        resultFocusID = catalog.apps[min(catalog.apps.count - 1, max(0, current + delta))].id
+        searchFocus = .results
+        return .handled
+    }
+
+    private func editSearch(_ value: String) {
+        query.edit(value)
+        if query.term.isEmpty {
+            resultFocusID = nil
+            resultScrollID = nil
+            catalog.clearSearchResults()
+        }
+    }
+
     private var catalogSearchBar: some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass").font(.system(size: 14, weight: .light)).foregroundStyle(.secondary)
-            TextField("名称、Bundle ID、ID 或链接", text: $catalogQuery)
-                .textFieldStyle(.plain).font(.system(size: 12)).onSubmit(searchApps)
+            TextField("名称、Bundle ID、ID 或链接", text: Binding(get: { query.draft }, set: editSearch))
+                .textFieldStyle(.plain).font(.system(size: 13)).focused($searchFocus, equals: .query)
+                .onSubmit(searchApps)
                 .layoutPriority(1).accessibilityLabel("搜索应用")
-            if !catalogQuery.isEmpty {
+            if !query.draft.isEmpty {
                 Button {
-                    catalogQuery = ""
-                    submittedCatalogQuery = ""
-                    catalog.clearSearchResults()
+                    editSearch("")
                 } label: {
                     Image(systemName: "xmark.circle.fill").font(.system(size: 12))
                 }.buttonStyle(.plain).foregroundStyle(.secondary)
                     .help("清除搜索内容").accessibilityLabel("清除搜索内容")
             }
             SearchRegionPicker(country: catalog.country, select: catalog.selectCountry)
-            if catalog.busy {
+            if catalog.busy && !editingQuery {
                 ProgressView().controlSize(.mini)
-                Button("取消") { catalog.cancel() }.buttonStyle(.borderless)
+                Button("取消") { query.submitted = ""; catalog.cancel() }.buttonStyle(.borderless)
             } else {
                 Button("搜索", action: searchApps).buttonStyle(DeskPrimaryButtonStyle(compact: true)).fixedSize()
-                    .disabled(catalogQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(query.term.isEmpty)
             }
-        }.padding(.horizontal, 12).frame(height: 40).deskCard(cornerRadius: 12)
+        }.padding(.horizontal, 12).frame(height: 42).deskCard(cornerRadius: 12)
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(searchFocus == .query ? DeskAppearance.accent.opacity(0.55) : .clear, lineWidth: 1.5).allowsHitTesting(false))
     }
     private func downloadsButton(compact: Bool) -> some View {
         Button {
@@ -91,6 +141,10 @@ extension ContentView {
             .help("查看已下载 IPA").accessibilityLabel("已下载 IPA")
             .popover(isPresented: $showDownloads, arrowEdge: .bottom) { downloadsPopover }
     }
+    private var verifiedDownloads: [DownloadedIPA] {
+        downloadedIPAs.filter { $0.issue(in: references.facts) == nil }
+    }
+
     private var downloadsPopover: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
@@ -108,9 +162,17 @@ extension ContentView {
                 } label: {
                     Image(systemName: "folder").font(.system(size: 13))
                 }.buttonStyle(.plain).help("打开默认下载文件夹").accessibilityLabel("打开默认下载文件夹")
-                Button("移到废纸篓…", role: .destructive, action: confirmTrashDownloads)
-                    .buttonStyle(.plain).foregroundStyle(downloadedIPAs.isEmpty || runner.busy ? Color.secondary : Color.red)
-                    .disabled(downloadedIPAs.isEmpty || runner.busy)
+                if !downloadedIPAs.isEmpty {
+                    Menu {
+                        Button("仅清除下载记录…", action: clearDownloadHistory)
+                        Divider()
+                        Button("将已核对的 \(verifiedDownloads.count) 个文件移到废纸篓…", role: .destructive) {
+                            confirmTrashDownloads()
+                        }.disabled(verifiedDownloads.isEmpty)
+                    } label: { Image(systemName: "ellipsis.circle") }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .disabled(runner.busy).accessibilityLabel("管理下载记录")
+                }
             }
             Label(defaultDownloadFolder.path, systemImage: "folder")
                 .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
@@ -122,96 +184,160 @@ extension ContentView {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         ForEach(downloadedIPAs) { entry in
-                            HStack(spacing: 4) {
-                                Button {
-                                    guard !Core.isMissingFile(entry.url) else {
-                                        refreshIPAReferences()
-                                        return
-                                    }
-                                    NSWorkspace.shared.activateFileViewerSelecting([entry.url])
-                                } label: {
-                                    HStack(spacing: 10) {
-                                        Image(systemName: "doc.zipper").font(.system(size: 17)).foregroundStyle(DeskAppearance.accent)
-                                        VStack(alignment: .leading, spacing: 4) {
-                                            Text(entry.appName).font(.system(size: 12, weight: .medium)).lineLimit(1)
-                                            Text(entry.url.lastPathComponent).font(.caption).foregroundStyle(.secondary)
-                                                .lineLimit(1).truncationMode(.middle)
-                                        }
-                                        Spacer(minLength: 8)
-                                        Image(systemName: "arrow.up.right").font(.system(size: 10)).foregroundStyle(.secondary)
-                                    }.padding(.vertical, 9).padding(.horizontal, 8)
-                                        .contentShape(Rectangle())
-                                }.buttonStyle(.plain).help("在 Finder 中显示：\(entry.url.path)")
-                                    .contextMenu {
-                                        Button("去解密") { useDownloadedIPAForDecryption(entry.url) }
-                                        Button("用于初始化模型") { useDownloadedIPAForSetup(entry.url) }
-                                            .disabled(runner.busy || !store.canUseSelected)
-                                    }
-                                Button { useDownloadedIPAForDecryption(entry.url) } label: {
-                                    Image(systemName: "lock.open").font(.system(size: 13)).frame(width: 26, height: 28)
-                                }.buttonStyle(.plain).foregroundStyle(DeskAppearance.accent).help("去解密").accessibilityLabel("去解密")
-                                Button { sendIPAWithAirDrop(entry.url) } label: {
-                                    Image(systemName: "square.and.arrow.up").font(.system(size: 14))
-                                        .foregroundStyle(DeskAppearance.accent).frame(width: 28, height: 28)
-                                        .contentShape(Rectangle())
-                                }.buttonStyle(.plain).help("通过 AirDrop 发送")
-                                    .accessibilityLabel("通过 AirDrop 发送 \(entry.url.lastPathComponent)")
-                            }
+                            historyRow(entry)
                             if entry.id != downloadedIPAs.last?.id { Divider().padding(.leading, 33) }
                         }
                     }
-                }.frame(height: min(CGFloat(downloadedIPAs.count) * 51, 255))
+                }.frame(height: min(CGFloat(downloadedIPAs.count) * 58, 290))
             }
-        }.padding(16).frame(width: 340)
+        }.padding(16).frame(width: 396)
             .task(id: downloadedIPAs.isEmpty) {
                 guard !downloadedIPAs.isEmpty else { return }
                 while !Task.isCancelled {
                     do { try await Task.sleep(for: .seconds(2)) }
                     catch { return }
                     guard !Task.isCancelled else { return }
-                    refreshIPAReferences()
+                    refreshIPAReferences(periodic: true)
                 }
             }
     }
-    private func useDownloadedIPAForDecryption(_ url: URL) {
-        guard !Core.isMissingFile(url) else { refreshIPAReferences(); return }
-        showDownloads = false
-        inputIPAs = []
-        addInputIPAs([url])
-        page = .decrypt
+    private func historyRow(_ entry: DownloadedIPA) -> some View {
+        let issue = entry.issue(in: references.facts)
+        return HStack(spacing: 8) {
+            Button {
+                withVerifiedFile(entry) { url, _ in NSWorkspace.shared.activateFileViewerSelecting([url]) }
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: issue == nil ? "doc.zipper" : "exclamationmark.triangle")
+                        .foregroundStyle(issue == nil ? DeskAppearance.accent : Color.orange)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(issue == nil ? entry.appName : entry.url.lastPathComponent)
+                            .fontWeight(.medium).lineLimit(1).truncationMode(.middle)
+                        Text(issue ?? entry.url.lastPathComponent).font(.system(size: 11))
+                            .foregroundStyle(issue == nil ? Color.secondary : Color.orange)
+                            .lineLimit(1).truncationMode(.middle)
+                    }
+                    Spacer(minLength: 0)
+                }.padding(.vertical, 9).contentShape(Rectangle())
+            }.buttonStyle(.plain).disabled(issue != nil).help(entry.url.path)
+                .contextMenu {
+                    Button("去解密") { openDownloaded(entry) }.disabled(issue != nil || runner.busy)
+                    Button("用于初始化模型") {
+                        withVerifiedFile(entry) { url, stamp in
+                            guard !runner.busy, store.canUseSelected else { return }
+                            selectSetupIPA(url, expected: stamp)
+                            showDownloads = false
+                            page = .account
+                            showModelSetup = true
+                        }
+                    }.disabled(issue != nil || runner.busy || !store.canUseSelected)
+                }
+            Button { openDownloaded(entry) } label: { Image(systemName: "lock.open").frame(width: 24, height: 28) }
+                .buttonStyle(.plain).help("去解密").accessibilityLabel("去解密").disabled(issue != nil || runner.busy)
+            Button {
+                withVerifiedFile(entry) { url, _ in
+                    showDownloads = false
+                    guard let service = NSSharingService(named: .sendViaAirDrop), service.canPerform(withItems: [url]) else {
+                        noticeText = "AirDrop 当前不可用。"
+                        return
+                    }
+                    service.perform(withItems: [url])
+                }
+            } label: { Image(systemName: "square.and.arrow.up").frame(width: 24, height: 28) }
+                .buttonStyle(.plain).help("通过 AirDrop 发送").accessibilityLabel("通过 AirDrop 发送").disabled(issue != nil)
+            Menu {
+                if issue != nil {
+                    Button("重新核对") { refreshIPAReferences() }
+                    if let stamp = references.facts[entry.url.standardizedFileURL]?.stamp {
+                        Button("确认当前位置的文件…") { confirmReplacement(entry, stamp: stamp) }
+                    }
+                }
+                Button("仅移除此记录") {
+                    downloadedIPAs.removeAll { $0.id == entry.id }
+                    DownloadedIPA.save(downloadedIPAs)
+                }
+                Button("将此文件移到废纸篓…", role: .destructive) { confirmTrashDownloads(only: entry) }
+                    .disabled(issue != nil)
+            } label: { Image(systemName: "ellipsis") }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .disabled(runner.busy).accessibilityLabel("管理 \(entry.url.lastPathComponent)")
+        }.padding(.horizontal, 6)
     }
-    private func sendIPAWithAirDrop(_ url: URL) {
-        guard !Core.isMissingFile(url) else {
+
+    private func confirmReplacement(_ entry: DownloadedIPA, stamp: Core.FileStamp) {
+        showDownloads = false
+        let alert = NSAlert()
+        alert.messageText = "将当前文件作为新记录？"
+        alert.informativeText = "\(entry.url.path)\n\n原记录的应用名、版本和账户关联将移除。磁盘文件不会更改。"
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "确认文件")
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        let replacement = DownloadedIPA(url: entry.url, appName: entry.url.lastPathComponent, stamp: stamp)
+        Task { @MainActor in
+            guard await replacement.check() == nil, !runner.busy,
+                  let index = downloadedIPAs.firstIndex(where: { $0.id == entry.id && $0.stamp == entry.stamp }) else {
+                noticeText = "文件或记录发生变化，请重新核对。"; refreshIPAReferences(); return
+            }
+            downloadedIPAs[index] = replacement
+            DownloadedIPA.save(downloadedIPAs)
             refreshIPAReferences()
-            return
         }
-        showDownloads = false
-        guard let airDrop = NSSharingService(named: .sendViaAirDrop), airDrop.canPerform(withItems: [url]) else {
-            noticeText = "AirDrop 当前不可用。"
-            return
-        }
-        airDrop.perform(withItems: [url])
     }
-    private func useDownloadedIPAForSetup(_ url: URL) {
-        guard !runner.busy, store.canUseSelected, !Core.isMissingFile(url) else {
-            refreshIPAReferences()
-            return
+
+    private func withVerifiedFile(_ entry: DownloadedIPA, action: @escaping (URL, Core.FileStamp) -> Void) {
+        Task { @MainActor in
+            let verified = await entry.verifiedFile()
+            guard showDownloads, downloadedIPAs.contains(where: { $0.id == entry.id && $0.stamp == entry.stamp }) else { return }
+            guard let stamp = verified.stamp else {
+                showDownloads = false
+                let issue = verified.issue ?? "暂时无法核对文件"
+                noticeText = "\(issue)，已停止操作。"
+                refreshIPAReferences()
+                return
+            }
+            action(entry.url, stamp)
         }
-        setupIPA = url.path
-        showDownloads = false
-        page = .account
-        showModelSetup = true
     }
-    private func confirmTrashDownloads() {
+
+    private func openDownloaded(_ entry: DownloadedIPA) {
+        withVerifiedFile(entry) { url, stamp in
+            guard !runner.busy else { return }
+            showDownloads = false
+            imports = IPAImportQueue()
+            selectedIPAs = IPASelection()
+            selectedIPAs.add(url, stamp: stamp)
+            page = .decrypt
+        }
+    }
+
+    private func clearDownloadHistory() {
+        guard !runner.busy else { return }
+        showDownloads = false
+        let alert = NSAlert()
+        alert.messageText = "清除 \(downloadedIPAs.count) 条下载记录？"
+        alert.informativeText = "所有 IPA 文件都会保留在原位置。"
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "仅清除记录")
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        downloadedIPAs = []
+        DownloadedIPA.save([])
+    }
+
+    private func confirmTrashDownloads(only item: DownloadedIPA? = nil) {
         guard !runner.busy else { return }
         refreshIPAReferences()
-        let entries = downloadedIPAs
+        let entries = verifiedDownloads.filter { item == nil || ($0.id == item?.id && $0.stamp == item?.stamp) }
+        // Pin the complete current stamp before showing the confirmation.
+        // Core.recycleIPAs still rejects any subsequent change, including ctime.
+        let expected = Dictionary(uniqueKeysWithValues: entries.compactMap { entry in
+            entry.verifiedStamp(in: references.facts).map { (entry.id, $0) }
+        })
         guard !entries.isEmpty else { return }
         showDownloads = false
 
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "将已下载的 IPA 移到废纸篓？"
+        alert.messageText = "将这 \(entries.count) 个 IPA 文件移到废纸篓？"
         if let entry = entries.first, entries.count == 1 {
             alert.informativeText = entry.url.path
         } else {
@@ -220,14 +346,16 @@ extension ContentView {
             let additional = folders.count > 3 ? "\n另有 \(folders.count - 3) 个文件夹。" : ""
             alert.informativeText = "将移走列表中的 \(entries.count) 个 IPA 文件，来源：\n\n\(locations)\(additional)"
         }
+        if item == nil && entries.count < downloadedIPAs.count {
+            alert.informativeText += "\n已跳过 \(downloadedIPAs.count - entries.count) 条未核对记录。"
+        }
         alert.addButton(withTitle: "取消")
         alert.addButton(withTitle: "移到废纸篓")
         guard alert.runModal() == .alertSecondButtonReturn else { return }
 
         Task { @MainActor in
-            let outcome = await runner.fileWork("正在将 IPA 移到废纸篓…") {
-                Core.recycleIPAs(entries.map(\.url))
-            }
+            guard !runner.busy else { return }
+            let outcome = await runner.trashFiles(entries.map(\.url), expected: expected)
             switch outcome {
             case .success(let (removed, failures)):
                 downloadedIPAs.removeAll { removed.contains($0.id) }
@@ -250,31 +378,39 @@ extension ContentView {
                 Text("\(catalog.apps.count) 个应用").font(.caption).foregroundStyle(.secondary)
                 Spacer()
             }
-            ScrollView {
-                LazyVStack(spacing: 0) {
-                    ForEach(catalog.apps) { app in
-                        Button { openCatalogApp(String(app.id)) } label: {
-                            HStack(spacing: 16) {
-                                catalogIcon(app, size: 42)
-                                VStack(alignment: .leading, spacing: 6) {
-                                    Text(app.name).font(.system(size: 12, weight: .medium)).lineLimit(1)
-                                    Text(app.artist ?? app.bundleID).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                                }
-                                Spacer(minLength: 12)
-                                VStack(alignment: .trailing, spacing: 4) {
-                                    HStack(spacing: 8) {
-                                        if let version = app.version { Text(version) }
-                                        if let price = app.priceText { Text(price).foregroundStyle(DeskAppearance.accent) }
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(catalog.apps) { app in
+                            Button { openCatalogApp(String(app.id)) } label: {
+                                HStack(spacing: 16) {
+                                    catalogIcon(app, size: 42)
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        Text(app.name).font(.system(size: 12, weight: .medium)).lineLimit(1)
+                                        Text(app.artist ?? app.bundleID).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                                     }
-                                    if let size = app.sizeText { Text(size).monospacedDigit() }
-                                }.font(.caption).foregroundStyle(.secondary)
-                                Image(systemName: "chevron.right").font(.system(size: 11, weight: .medium)).foregroundStyle(.tertiary)
-                            }.padding(18).contentShape(Rectangle())
-                        }.buttonStyle(.plain)
-                        if app.id != catalog.apps.last?.id { Divider().padding(.leading, 82).padding(.trailing, 18) }
+                                    Spacer(minLength: 12)
+                                    VStack(alignment: .trailing, spacing: 4) {
+                                        HStack(spacing: 8) {
+                                            if let version = app.version { Text(version) }
+                                            if let price = app.priceText { Text(price).foregroundStyle(DeskAppearance.accent) }
+                                        }
+                                        if let size = app.sizeText { Text(size).monospacedDigit() }
+                                    }.font(.caption).foregroundStyle(.secondary)
+                                    Image(systemName: "chevron.right").font(.system(size: 11, weight: .medium)).foregroundStyle(.tertiary)
+                                }.padding(.horizontal, 16).padding(.vertical, 12).contentShape(Rectangle())
+                            }.buttonStyle(.plain)
+                                .background(searchFocus == .results && resultFocusID == app.id ? DeskAppearance.accent.opacity(0.12) : .clear)
+                                .deskHover().id(app.id)
+                            if app.id != catalog.apps.last?.id { Divider().padding(.leading, 82).padding(.trailing, 18) }
+                        }
+                    }.scrollTargetLayout().deskCard()
+                }.scrollPosition(id: $resultScrollID)
+                    .focusable().focusEffectDisabled().focused($searchFocus, equals: .results)
+                    .onChange(of: resultFocusID) {
+                        if let id = resultFocusID { proxy.scrollTo(id) }
                     }
-                }.deskCard()
-            }.scrollIndicators(.hidden)
+            }
         }.frame(maxHeight: .infinity)
     }
     private func catalogIcon(_ app: CatalogApp?, size: CGFloat) -> some View {
@@ -284,16 +420,21 @@ extension ContentView {
         }.frame(width: size, height: size).clipShape(RoundedRectangle(cornerRadius: size * 0.22))
     }
     private func openCatalogApp(_ id: String) {
+        resultFocusID = Int64(id)
+        versionFilter = ""; versionDraft = ""; searchFocus = nil
+        appLink = id; catalog.selectApp(id); showAppDetails = true; showVersionEntry = false
         preventAppStoreUpdates = false
-        appLink = id; catalog.selectApp(id); showAppDetails = true; showVersionEntry = false; loadVersions()
+        if let job = activeDownload, job.id == id {
+            catalog.selectedVersion = job.versionID; preventAppStoreUpdates = job.noUpdate
+        }
+        loadVersions()
     }
     func versionBrowser(_ id: String) -> some View {
         let app = catalog.app(for: id)
-        let loadingName = catalog.isWaitingForAppName(id)
-        return VStack(alignment: .leading, spacing: 20) {
+        return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 18) {
-                catalogIcon(app, size: 54)
-                VStack(alignment: .leading, spacing: 8) {
+                catalogIcon(app, size: 44)
+                VStack(alignment: .leading, spacing: 3) {
                     Text(app?.name ?? "App ID \(id)").font(.system(size: 18, weight: .medium)).lineLimit(2)
                     Text(app?.artist ?? "从 Apple 获取所选版本")
                         .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
@@ -306,7 +447,7 @@ extension ContentView {
                                 Text(bundleID).lineLimit(1).truncationMode(.middle)
                                 Image(systemName: "doc.on.doc").font(.system(size: 9))
                             }
-                        }.buttonStyle(.plain).font(.system(size: 10)).foregroundStyle(.secondary)
+                        }.buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(.secondary)
                             .help("复制 Bundle ID").accessibilityLabel("复制 Bundle ID \(bundleID)")
                     }
                 }
@@ -326,91 +467,8 @@ extension ContentView {
                     }
                 }
             }.padding(.vertical, 4)
-            VStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: 10) {
-                    Text("版本记录").font(.system(size: 12, weight: .medium))
-                    if catalog.versionsLoaded { Text("\(catalog.versions.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary) }
-                    Spacer()
-                    Picker("版本来源", selection: $catalog.source) {
-                        ForEach(VersionSource.allCases) { Text($0.rawValue).tag($0) }
-                    }.labelsHidden().fixedSize().controlSize(.small)
-                    Button(action: loadVersions) { Image(systemName: "arrow.clockwise") }
-                        .buttonStyle(.borderless).help("刷新版本记录").disabled(catalog.busy)
-                }.padding(20)
-                if let error = catalog.error {
-                    Label(error, systemImage: "exclamationmark.circle")
-                        .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                        .padding(.horizontal, 20).padding(.bottom, 12)
-                }
-                HStack {
-                    Text("版本").frame(maxWidth: .infinity, alignment: .leading)
-                    Text("记录日期").frame(width: 100, alignment: .leading)
-                    Text("版本 ID").frame(width: 126, alignment: .trailing)
-                }.font(.system(size: 10, weight: .medium)).foregroundStyle(.secondary).padding(.horizontal, 22).padding(.bottom, 12)
-                Divider().padding(.horizontal, 20)
-                ScrollView {
-                    LazyVStack(spacing: 2) {
-                        versionRow(version: app?.version.map { "\($0) · 最新版" } ?? "最新版本", identifier: "", date: "—")
-                        ForEach(catalog.versions) { version in
-                            versionRow(version: catalog.details[version.id]?.displayVersion ?? version.version,
-                                       identifier: version.id, date: version.date.isEmpty ? "—" : String(version.date.prefix(10)))
-                        }
-                        if catalog.versionsLoaded && catalog.versions.isEmpty {
-                            Text("此来源暂无历史记录，可切换来源或指定版本 ID。")
-                                .font(.caption).foregroundStyle(.secondary).padding(24)
-                        }
-                    }.padding(8)
-                }.scrollIndicators(.hidden).frame(maxHeight: .infinity)
-            }.deskCard().frame(maxHeight: .infinity)
-            VStack(alignment: .leading, spacing: 12) {
-                if showVersionEntry {
-                    HStack(spacing: 12) {
-                        TextField("指定版本 ID（留空下载最新版）", text: $catalog.selectedVersion)
-                            .textFieldStyle(.roundedBorder).onSubmit(loadVersionMetadata)
-                        Button("读取信息", action: loadVersionMetadata)
-                            .disabled(runner.busy || catalog.selectedVersion.isEmpty || !catalog.validVersion || !canDownload)
-                    }
-                    if !catalog.validVersion { Text("版本 ID 应为正整数。").font(.caption).foregroundStyle(.orange) }
-                    if let detail = catalog.details[catalog.selectedVersion] {
-                        Text("版本 \(detail.displayVersion)" + (detail.dateText.map { " · 包内日期 \($0)" } ?? ""))
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    if let error = catalog.metadataError { Text(error).font(.caption).foregroundStyle(.secondary) }
-                }
-                HStack(spacing: 16) {
-                    Button(showVersionEntry ? "收起版本 ID" : "指定版本 ID") { showVersionEntry.toggle() }
-                        .buttonStyle(.plain).font(.caption).foregroundStyle(.secondary)
-                    Toggle("直接保存", isOn: $saveIPAsDirectly).toggleStyle(.checkbox).font(.caption).controlSize(.small)
-                        .help("直接保存到默认下载文件夹，同名文件追加序号").disabled(runner.busy)
-                    Toggle("不再更新", isOn: $preventAppStoreUpdates).toggleStyle(.checkbox)
-                        .font(.caption).controlSize(.small)
-                        .disabled(runner.busy || catalog.purchaseStatus[id] == .unowned)
-                        .help("保存时移除 IPA 的 App Store 更新识别元数据")
-                    Spacer()
-                    if needsSelectedLogin, let account = store.selectedProfile {
-                        Text("登录会话失效").font(.caption).foregroundStyle(.secondary)
-                        Button("重新登录") { login(account) }
-                            .buttonStyle(DeskPrimaryButtonStyle()).controlSize(.large)
-                            .disabled(runner.busy || !store.canUseSelected)
-                    } else if let price = app?.priceText, catalog.purchaseStatus[id] == .unowned {
-                        Button {
-                            if let url = URL(string: "https://apps.apple.com/\(catalog.country.lowercased())/app/id\(id)") {
-                                if NSWorkspace.shared.open(url) { purchasePageAppID = id }
-                            }
-                        } label: {
-                            Label("在 App Store 查看 · \(price)", systemImage: "arrow.up.right")
-                        }.buttonStyle(DeskPrimaryButtonStyle()).controlSize(.large)
-                            .help("打开 App Store 商品页")
-                    } else {
-                        Button(action: download) {
-                            Label("下载", systemImage: "arrow.down").frame(minWidth: 126)
-                        }.buttonStyle(DeskPrimaryButtonStyle()).controlSize(.large)
-                            .disabled(runner.busy || !canDownload || !catalog.validVersion || loadingName)
-                            .help(canDownload ? "从 Apple 下载 IPA" : "请先添加并登录 Apple ID")
-                    }
-                }
-                Text("IPA 由 Apple 提供，使用当前账户的商店地区与许可。").font(.system(size: 10)).foregroundStyle(.tertiary)
-            }
+            versionList(id, app: app)
+            downloadBar(id, app: app)
         }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .task(id: "\(id):\(catalog.country):\(store.selected?.uuidString ?? "")") {
                 await catalog.lookUpAppName(id)
@@ -421,19 +479,6 @@ extension ContentView {
                     catalog.purchaseStatus[id] = nil
                 }
             }
-    }
-    private func versionRow(version: String, identifier: String, date: String) -> some View {
-        Button { catalog.selectedVersion = identifier } label: {
-            HStack(spacing: 8) {
-                Image(systemName: catalog.selectedVersion == identifier ? "checkmark.circle.fill" : "circle")
-                    .foregroundStyle(catalog.selectedVersion == identifier ? DeskAppearance.accent : Color.secondary.opacity(0.25)).frame(width: 16)
-                Text(version).font(.system(size: 12, weight: .medium)).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-                Text(date).font(.system(size: 11)).foregroundStyle(.secondary).frame(width: 100, alignment: .leading)
-                Text(identifier.isEmpty ? "自动选择" : identifier).font(.system(size: 11).monospacedDigit())
-                    .foregroundStyle(.secondary).frame(width: 126, alignment: .trailing)
-            }.padding(.horizontal, 14).padding(.vertical, 13).contentShape(Rectangle())
-                .background(catalog.selectedVersion == identifier ? DeskAppearance.accent.opacity(0.07) : .clear, in: RoundedRectangle(cornerRadius: 9))
-        }.buttonStyle(.plain)
     }
     func syncAccountRegion() {
         guard let account = store.selectedProfile, account.appleID != nil,
@@ -446,19 +491,25 @@ extension ContentView {
     func resumeCatalog() {
         if showAppDetails, Core.appID(appLink) != nil {
             if !catalog.busy && catalog.error == nil && !catalog.versionsLoaded { loadVersions() }
-        } else if !catalog.busy && catalog.error == nil && !submittedCatalogQuery.isEmpty && !catalog.searched {
-            catalog.search(submittedCatalogQuery)
+        } else if !editingQuery && !catalog.busy && catalog.error == nil && !query.submitted.isEmpty && !catalog.searched {
+            catalog.search(query.submitted)
         }
     }
-    private func returnToSearch() {
-        showAppDetails = false
+    func returnToSearch() {
+        showAppDetails = false; showVersionEntry = false; searchFocus = nil
         catalog.selectApp(nil)
         resumeCatalog()
+        DispatchQueue.main.async {
+            guard page == .download, !showAppDetails else { return }
+            if let id = resultFocusID, !editingQuery, catalog.apps.contains(where: { $0.id == id }) {
+                searchFocus = .results
+            } else { searchFocus = .query }
+        }
     }
     func searchApps() {
-        let term = catalogQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let term = query.term
         guard !term.isEmpty else { return }
-        submittedCatalogQuery = term
+        resultFocusID = nil; resultScrollID = nil; query.submitted = term
         showAppDetails = false; catalog.selectApp(nil); catalog.search(term)
     }
     func loadVersions() {
@@ -472,7 +523,7 @@ extension ContentView {
               canDownload, catalog.details[version] == nil else { return }
         let account = store.selected
         run("ipatool", ["get-version-metadata", "--app-id", id, "--external-version-id", version, "--platform", "iphone"], "正在读取所选版本信息") { ok in
-            guard store.selected == account, showAppDetails, Core.appID(appLink) == id else { return }
+            guard store.selected == account, showAppDetails, Core.appID(appLink) == id, catalog.selectedVersion == version else { return }
             guard ok else {
                 guard !runner.cancelled else { return }
                 if runner.title == "账户身份校验未通过" {
@@ -488,7 +539,7 @@ extension ContentView {
             }
             do {
                 let detail = try DownloadCatalog.response(CatalogVersion.self, in: runner.output)
-                guard detail.externalVersionID == version else { throw DeskError("返回的版本 ID 不匹配。") }
+                guard DownloadCatalog.canonicalID(detail.externalVersionID) == version else { throw DeskError("返回的版本 ID 不匹配。") }
                 catalog.details[version] = detail
             } catch { catalog.metadataError = error.localizedDescription }
         }

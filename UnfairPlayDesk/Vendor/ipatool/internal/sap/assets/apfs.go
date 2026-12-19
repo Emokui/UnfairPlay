@@ -71,13 +71,14 @@ func extractAPFSFiles(ctx context.Context, source io.ReaderAt, size int64, paths
 		return fmt.Errorf("create Apple filesystem extraction directory: %w", err)
 	}
 
-	for _, path := range paths {
+	for i, path := range paths {
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("extract Apple filesystem files: %w", err)
 		}
 		if err := extractor.extractImageFile(ctx, path, destination, filepath.Ext(path) != ".icxs"); err != nil {
 			return fmt.Errorf("extract %s from Apple filesystem: %w", path, err)
 		}
+		componentStep(ctx, i+2)
 	}
 
 	return nil

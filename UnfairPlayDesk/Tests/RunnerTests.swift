@@ -205,6 +205,24 @@ import Security
         let iosdump = try CatalogService.parseHistory(Data(#"{"code":200,"total":1,"data":[{"bundle_version":"1.4.2","external_identifier":894154892,"created_at":"2026-10-30 19:32:28"}]}"#.utf8))
         precondition(iosdump.first?.id == "894154892" && iosdump.first?.version == "1.4.2")
         precondition(VersionSource.allCases.map(\.rawValue) == ["Timbrd", "Bilin", "iOSDump"])
+        let versions = DownloadCatalog()
+        versions.selectApp("123")
+        versions.versions = [
+            CatalogHistoryVersion(id: "123456", version: "3.7.2", date: "2026-04-05"),
+            CatalogHistoryVersion(id: "234567", version: "3.7.2", date: "2026-03-31"),
+            CatalogHistoryVersion(id: "345678", version: "3.6", date: "2026-03-10")
+        ]
+        precondition(versions.applyVersion(" 123456 "))
+        for draft in ["abc", "-1", "0", "18446744073709551616"] {
+            precondition(!versions.applyVersion(draft))
+            precondition(versions.selectedVersion == "123456" && versions.validVersion)
+        }
+        precondition(versions.filteredVersions(" 3.7 ").map(\.id) == ["123456", "234567"])
+        precondition(versions.filteredVersions("5678").map(\.id) == ["345678"])
+        precondition(versions.filteredVersions("zzz").isEmpty && versions.filteredVersions("").count == 3)
+        precondition(versions.applyVersion("987654") && versions.versionArguments.last == "987654")
+        precondition(versions.applyVersion(" ") && versions.versionArguments.isEmpty)
+        print("PASS: draft validation, prior choice, manual IDs, auto mode and local version search")
         let catalog = DownloadCatalog()
         catalog.selectApp("123"); catalog.selectedVersion = "456"
         precondition(catalog.versionArguments == ["--external-version-id", "456"])
@@ -487,6 +505,22 @@ import Security
         precondition(runner.progress == nil && runner.title == "正在整理 IPA 与应用许可")
         runner.append("{\"message\":\"正在解密并校验可执行镜像\",\"phase\":\"images\",\"completed\":2,\"total\":4}\n")
         precondition(runner.progress == 0.5)
+        runner.append("{\"message\":\"正在准备认证组件\",\"phase\":\"components\",\"completed\":3,\"total\":9}\r\n")
+        runner.append("{\"message\":\"正在索引 Apple 镜像\",\"phase\":\"stage\"}\r\n")
+        runner.append("{\"message\":\"正在下载 Apple 组件\",\"phase\":\"transfer\"}\r\n")
+        precondition(runner.percentage == "33%" && runner.downloadSize == nil)
+        runner.append("{\"message\":\"正在准备认证组件\",\"phase\":\"components\",\"completed\":9,\"total\":9}\r\n")
+        precondition(runner.percentage == "100%")
+        runner.append("{\"message\":\"正在下载应用\",\"phase\":\"download\",\"completed\":7500000,")
+        runner.append("\"total\":10000000}\r")
+        runner.append("\n")
+        precondition(runner.percentage == "75%" && runner.downloadSize?.contains("/") == true)
+        runner.append("{\"message\":\"正在下载应用\",\"phase\":\"download\",\"completed\":9999,\"total\":10000}\n")
+        precondition(runner.percentage == "99%")
+        runner.append("{\"message\":\"正在下载应用\",\"phase\":\"download\",\"completed\":20000,\"total\":-1}\n")
+        precondition(runner.percentage == nil && runner.downloadSize?.hasPrefix("已下载") == true)
+        runner.append("{\"message\":\"正在整理 IPA\",\"phase\":\"stage\"}\n")
+        precondition(runner.progress == nil && runner.downloadSize == nil)
         print("PASS: stage progress clears stale download percentage; image progress and auth prompts update correctly")
 
         let checker = URL(fileURLWithPath: ProcessInfo.processInfo.environment["DESK_MODELCHECK"]!)
@@ -726,6 +760,16 @@ import Security
         precondition(Core.errorHint("version metadata account does not match selected profile").contains("所选账户不一致"))
         precondition(Core.errorHint("failed to refresh Apple login: password is required to sign in").contains("登录会话已过期"))
         precondition(Core.errorHint("load cookie jar: unexpected end of JSON input").contains("Cookie"))
+        let keychainProgress = "正在读取钥匙串中的设备认证状态，如有系统提示请授权\n"
+        let imageError = keychainProgress + "prepare authentication components: open remote image: Get https://updates.cdn-apple.com/restore.ipsw: dial tcp "
+        for address in ["127.0.0.1", "[::1]"] {
+            let hint = Core.errorHint(imageError + address + ":443: connect: connection refused")
+            precondition(hint.contains("/etc/hosts") && hint.contains("updates.cdn-apple.com"))
+        }
+        precondition(Core.errorHint(keychainProgress + "read remote image at offset 1638147079: net/http: TLS handshake timeout").contains("TLS 握手超时"))
+        let remoteHint = Core.errorHint(imageError + "192.0.2.1:443: connect: connection refused")
+        precondition(!remoteHint.contains("管理员授权") && !remoteHint.contains("/etc/hosts"))
+        precondition(Core.errorHint("authorization cancelled", privileged: true).contains("管理员授权"))
         precondition(Core.email(in: "{\"success\":true,\"email\":\"A@Example.com\"}") == "a@example.com")
         print("PASS: abandoned staging recovery, account email parsing and actionable Chinese error hints")
 
@@ -768,8 +812,9 @@ import Security
         ] {
             precondition(!renderedDiag.contains(forbidden), "TaskDiagnostic leaked \(forbidden)")
         }
-        precondition(renderedDiag.contains(#"\"[URL]\""#) && renderedDiag.contains(#"\"/Users/[用户]/Downloads/App.ipa\""#))
-        precondition(renderedDiag.contains(#"{"success":true}"#) && renderedDiag.contains("~/Downloads"))
+        precondition(renderedDiag.contains(#"\"[URL]\""#) && renderedDiag.contains("[本地路径]"))
+        precondition(!renderedDiag.contains("App.ipa") && !renderedDiag.contains("/Downloads"))
+        precondition(renderedDiag.contains(#"{"success":true}"#))
 
         // 24,000-char boundary must not split JSON and bypass allowedFields
         let boundaryJSON = #"{"message":"boundary-kept","forbidden_24k":"LEAK_ACROSS_24K_BOUNDARY","padding":""# + String(repeating: "p", count: 4000) + #"}"#

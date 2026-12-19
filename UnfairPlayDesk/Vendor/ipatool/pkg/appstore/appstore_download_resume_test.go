@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/majd/ipatool/v2/internal/progress"
 	"github.com/majd/ipatool/v2/pkg/util/operatingsystem"
 	"github.com/schollz/progressbar/v3"
 )
@@ -35,13 +36,23 @@ func TestDownloadFileResumesWithAndWithoutProgress(t *testing.T) {
 
 			store := &appstore{httpClient: newDownloadTestClient(), os: operatingsystem.New()}
 
-			var progress *progressbar.ProgressBar
+			var bar *progressbar.ProgressBar
 			if interactive {
-				progress = progressbar.NewOptions64(15, progressbar.OptionSetWriter(io.Discard))
+				bar = progressbar.NewOptions64(15, progressbar.OptionSetWriter(io.Discard))
 			}
 
-			if err := store.downloadFile(context.Background(), server.URL, path, progress); err != nil {
+			var counts [][2]int64
+			ctx := progress.WithCounts(t.Context(), func(phase, _ string, done, total int64) {
+				if phase != "download" {
+					t.Fatal(phase)
+				}
+				counts = append(counts, [2]int64{done, total})
+			})
+			if err := store.downloadFile(ctx, server.URL, path, bar); err != nil {
 				t.Fatal(err)
+			}
+			if len(counts) < 2 || counts[0] != [2]int64{7, 15} || counts[len(counts)-1] != [2]int64{15, 15} {
+				t.Fatalf("unexpected resumed progress %v", counts)
 			}
 
 			data, err := os.ReadFile(path)
@@ -145,5 +156,23 @@ func TestDownloadFileValidatesResumeResponses(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestDownloadUnknownLengthProgress(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		_, _ = io.WriteString(w, "example")
+	}))
+	defer server.Close()
+	store := &appstore{httpClient: newDownloadTestClient(), os: operatingsystem.New()}
+	var counts [][2]int64
+	ctx := progress.WithCounts(t.Context(), func(_, _ string, done, total int64) { counts = append(counts, [2]int64{done, total}) })
+	if err := store.downloadFile(ctx, server.URL, filepath.Join(t.TempDir(), "download.tmp"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(counts) < 2 || counts[0] != [2]int64{0, -1} || counts[len(counts)-1] != [2]int64{7, 7} {
+		t.Fatal(counts)
 	}
 }

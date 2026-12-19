@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"time"
 )
 
 const (
@@ -32,7 +31,8 @@ var frameworkImagePaths = []string{
 }
 
 func resolveRemoteImage(ctx context.Context) (Bundle, error) {
-	client := &http.Client{Timeout: 45 * time.Second}
+	client := imageClient()
+	defer client.CloseIdleConnections()
 	reportProgress(ctx, "正在读取 Apple 组件镜像")
 	remote, err := openRemoteFile(ctx, client)
 	if err != nil {
@@ -45,6 +45,11 @@ func resolveRemoteImage(ctx context.Context) (Bundle, error) {
 	}
 	defer journal.Close()
 	remote.journal = journal
+	// Failure to open the optional data cache must not prevent a login.
+	if parts, err := openJournalFile(filepath.Join(filepath.Dir(journal.file.Name()), partsJournalName), partsJournalLimit, remoteMaxChunk); err == nil {
+		defer parts.Close()
+		remote.parts = parts
+	}
 	archive, err := zip.NewReader(remote, remote.size)
 	if err != nil {
 		return Bundle{}, fmt.Errorf("read macOS %s (%s) restore image: %w", macOSVersion, macOSBuild, err)
@@ -67,6 +72,7 @@ func resolveRemoteImage(ctx context.Context) (Bundle, error) {
 	defer os.RemoveAll(workspace)
 
 	frameworkDirectory := filepath.Join(workspace, "frameworks")
+	componentStep(ctx, 1)
 	reportProgress(ctx, "正在提取 Apple 认证组件")
 	if err := extractFrameworkFiles(ctx, client, remote, fileSystemEntry, frameworkDirectory); err != nil {
 		return Bundle{}, err
@@ -77,10 +83,12 @@ func resolveRemoteImage(ctx context.Context) (Bundle, error) {
 	if err := extractAppleMediaServices(ctx, client, remote, systemOSEntry, appleMediaServicesPath); err != nil {
 		return Bundle{}, fmt.Errorf("extract AppleMediaServices from macOS %s (%s): %w", macOSVersion, macOSBuild, err)
 	}
+	componentStep(ctx, 2+len(frameworkImagePaths))
 	if err := extractFairPlayKext(archive, filepath.Join(frameworkDirectory, "FairPlayIOKit")); err != nil {
 		return Bundle{}, err
 	}
 
+	componentStep(ctx, 1+len(requiredFiles))
 	files := make(map[string][]byte, len(requiredFiles))
 
 	for _, spec := range requiredFiles {

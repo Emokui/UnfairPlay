@@ -10,10 +10,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
-	remoteReadAttempts    = 3
+	remoteReadAttempts    = 5
+	remoteParallelism     = 2
+	remoteMaxChunk        = 2 << 20
+	remoteMaxAhead        = 1 << 20
 	restoreImageUserAgent = "Mozilla/5.0"
 	remoteSmallReadSize   = 32 << 10
 	remoteReadAheadSize   = 256 << 10
@@ -30,46 +34,31 @@ type remoteFile struct {
 	previous    bool
 	lastEnd     int64
 	journal     *rangeJournal
+	parts       *rangeJournal
+	ahead       int
+	stats       transferStats
+	slots       chan struct{}
 }
 
-//nolint:wsl // Request construction and validation are clearer in protocol order.
+func imageClient() *http.Client {
+	client := &http.Client{Timeout: 75 * time.Second}
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr := base.Clone()
+		tr.TLSHandshakeTimeout = 25 * time.Second
+		tr.MaxConnsPerHost = remoteParallelism
+		tr.MaxIdleConnsPerHost = remoteParallelism
+		client.Transport = tr
+	}
+	return client
+}
+
 func openRemoteFile(ctx context.Context, client *http.Client) (*remoteFile, error) {
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, macOSRestoreURL, nil)
-	if err != nil {
-		return nil, fmt.Errorf("create remote image request: %w", err)
-	}
-
-	request.Header.Set("User-Agent", restoreImageUserAgent)
-	request.Header.Set("Range", "bytes=0-0")
-	response, err := client.Do(request)
-
-	if err != nil {
+	r := &remoteFile{ctx: ctx, client: client, url: macOSRestoreURL, slots: make(chan struct{}, remoteParallelism)}
+	r.stats.last = time.Now()
+	if _, err := r.fetch(ctx, make([]byte, 1), 0); err != nil {
 		return nil, fmt.Errorf("open remote image: %w", err)
 	}
-
-	defer response.Body.Close()
-
-	if response.StatusCode != http.StatusPartialContent {
-		return nil, fmt.Errorf("open remote image: server returned %s without byte-range support", response.Status)
-	}
-
-	start, end, size, err := parseContentRange(response.Header.Get("Content-Range"))
-	if err != nil {
-		return nil, fmt.Errorf("open remote image: %w", err)
-	}
-	if start != 0 || end != 0 {
-		return nil, fmt.Errorf("open remote image: server returned unexpected byte range %d-%d", start, end)
-	}
-
-	probe, err := io.ReadAll(io.LimitReader(response.Body, 2))
-	if err != nil {
-		return nil, fmt.Errorf("read remote image probe: %w", err)
-	}
-	if len(probe) != 1 {
-		return nil, errors.New("remote image probe has an invalid length")
-	}
-
-	return &remoteFile{ctx: ctx, client: client, url: macOSRestoreURL, size: size}, nil
+	return r, nil
 }
 
 //nolint:wsl // Parsing checks are clearer in wire-format order.
@@ -123,6 +112,9 @@ func (r *remoteFile) ReadAt(data []byte, offset int64) (int, error) {
 		return 0, fmt.Errorf("read remote image: %w", err)
 	}
 	r.mu.Lock()
+	if !r.previous || offset != r.lastEnd {
+		r.ahead = 0
+	}
 	if offset >= r.cacheOffset && offset+int64(wanted) <= r.cacheOffset+int64(len(r.cache)) {
 		copy(data[:wanted], r.cache[offset-r.cacheOffset:offset-r.cacheOffset+int64(wanted)])
 		r.previous, r.lastEnd = true, offset+int64(wanted)
@@ -135,19 +127,21 @@ func (r *remoteFile) ReadAt(data []byte, offset int64) (int, error) {
 	}
 	// Sparse metadata reads stay exact; only a sequential small-read stream
 	// earns read-ahead. This avoids fetching large unused image regions.
-	ahead := r.previous && offset == r.lastEnd && wanted <= remoteSmallReadSize
+	fetchSize := wanted
+	if r.previous && offset == r.lastEnd && wanted <= remoteReadAheadSize {
+		r.ahead = min(remoteMaxAhead, max(remoteReadAheadSize, r.ahead*2))
+		fetchSize = int(min(int64(r.ahead), r.size-offset))
+	} else {
+		r.ahead = 0
+	}
 	r.previous, r.lastEnd = true, offset+int64(wanted)
 	r.mu.Unlock()
-	fetchSize := wanted
-	if ahead {
-		fetchSize = int(min(int64(remoteReadAheadSize), r.size-offset))
-	}
 	buffer := data[:wanted]
 	if fetchSize > wanted {
 		buffer = make([]byte, fetchSize)
 	}
 	count, err := r.readRange(buffer, offset)
-	if count == fetchSize && err == nil && fetchSize <= remoteReadAheadSize {
+	if count == fetchSize && err == nil && fetchSize <= remoteMaxAhead {
 		cached := buffer
 		if fetchSize == wanted {
 			cached = bytes.Clone(buffer)
@@ -169,77 +163,151 @@ func (r *remoteFile) ReadAt(data []byte, offset int64) (int, error) {
 	return wanted, nil
 }
 
-// Read and validate one wire range, resuming interrupted bodies as needed.
+// Split only substantial requests. Small sparse reads never trigger speculative
+// parallel downloads. Workers write disjoint slices and finish before returning.
 func (r *remoteFile) readRange(data []byte, offset int64) (int, error) {
-	wanted := len(data)
-	if r.journal != nil && r.journal.read(data, offset) {
-		return wanted, nil
+	if len(data) <= remoteMaxChunk {
+		return r.readPart(r.ctx, data, offset)
 	}
+	ctx, cancel := context.WithCancelCause(r.ctx)
+	defer cancel(nil)
+	var wg sync.WaitGroup
+	for worker := range remoteParallelism {
+		wg.Go(func() {
+			for i := worker * remoteMaxChunk; i < len(data) && ctx.Err() == nil; i += remoteParallelism * remoteMaxChunk {
+				part := data[i:min(i+remoteMaxChunk, len(data))]
+				if _, err := r.readPart(ctx, part, offset+int64(i)); err != nil {
+					cancel(err)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if err := context.Cause(ctx); err != nil {
+		return 0, err
+	}
+	return len(data), nil
+}
 
-	total := 0
-
-	var lastErr error
-
-	for attempt := 0; attempt < remoteReadAttempts && total < wanted; attempt++ {
-		start := offset + int64(total)
-		end := offset + int64(wanted) - 1
-
-		request, err := http.NewRequestWithContext(r.ctx, http.MethodGet, r.url, nil)
-		if err != nil {
-			return total, fmt.Errorf("create remote range request: %w", err)
+func (r *remoteFile) readPart(ctx context.Context, data []byte, offset int64) (int, error) {
+	j := r.journal
+	if len(data) > remoteSmallReadSize {
+		j = r.parts
+	}
+	if j != nil && j.read(data, offset) {
+		return len(data), nil
+	}
+	// Bound simultaneous requests across concurrent ReadAt callers, even on HTTP/2.
+	if r.slots != nil {
+		select {
+		case r.slots <- struct{}{}:
+			defer func() { <-r.slots }()
+		case <-ctx.Done():
+			return 0, ctx.Err()
 		}
+	}
+	n, err := r.fetch(ctx, data, offset)
+	if err == nil && j != nil {
+		j.store(data, offset)
+	}
+	return n, err
+}
 
-		request.Header.Set("User-Agent", restoreImageUserAgent)
-		request.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
-
-		response, err := r.client.Do(request)
+// Reuse the same retry policy for the one-byte probe and subsequent ranges.
+// Retry only the unread suffix after a short body. A mismatched range is fatal.
+func (r *remoteFile) fetch(ctx context.Context, data []byte, offset int64) (int, error) {
+	var lastErr error
+	total := 0
+	end := offset + int64(len(data)) - 1
+	for attempt := 0; attempt < remoteReadAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+		if attempt > 0 {
+			delay := (500 * time.Millisecond) << (attempt - 1)
+			r.stats.retry(ctx, attempt, delay)
+			select {
+			case <-ctx.Done():
+				return total, ctx.Err()
+			case <-time.After(delay):
+			}
+		}
+		start := offset + int64(total)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.url, nil)
+		if err != nil {
+			return total, err
+		}
+		req.Header.Set("User-Agent", restoreImageUserAgent)
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+		resp, err := r.client.Do(req)
 		if err != nil {
 			lastErr = err
-
 			continue
 		}
-
-		if response.StatusCode != http.StatusPartialContent {
-			response.Body.Close()
-
-			return total, fmt.Errorf("read remote image range: server returned %s", response.Status)
-		}
-
-		actualStart, actualEnd, actualSize, err := parseContentRange(response.Header.Get("Content-Range"))
-
-		if err != nil || actualStart != start || actualEnd != end || actualSize != r.size {
-			response.Body.Close()
-
-			if err != nil {
-				return total, fmt.Errorf("read remote image range: %w", err)
+		if resp.StatusCode != http.StatusPartialContent {
+			resp.Body.Close()
+			lastErr = fmt.Errorf("read remote image range: server returned %s", resp.Status)
+			switch resp.StatusCode {
+			case 408, 429, 500, 502, 503, 504:
+				continue
+			default:
+				return total, lastErr
 			}
-
-			return total, fmt.Errorf("read remote image range: server returned bytes %d-%d/%d, expected %d-%d/%d", actualStart, actualEnd, actualSize, start, end, r.size)
 		}
-
-		count, readErr := io.ReadFull(response.Body, data[total:wanted])
-		closeErr := response.Body.Close()
-		total += count
-
+		a, b, size, err := parseContentRange(resp.Header.Get("Content-Range"))
+		if err != nil || a != start || b != end || (r.size != 0 && size != r.size) || (resp.ContentLength >= 0 && resp.ContentLength != end-start+1) {
+			resp.Body.Close()
+			return total, fmt.Errorf("unexpected remote image range %q, expected bytes %d-%d (image size %d)", resp.Header.Get("Content-Range"), start, end, r.size)
+		}
+		// Only the initial probe sets size, before workers start.
+		if r.size == 0 {
+			r.size = size
+		}
+		n, readErr := io.ReadFull(io.TeeReader(resp.Body, transferWriter{r.ctx, &r.stats}), data[total:])
+		if readErr == nil && resp.ContentLength < 0 {
+			extra, extraErr := io.ReadAll(io.LimitReader(resp.Body, 1))
+			if extraErr != nil || len(extra) != 0 {
+				resp.Body.Close()
+				return total, errors.New("invalid remote image response length")
+			}
+		}
+		resp.Body.Close()
+		total += n
 		if readErr == nil {
-			lastErr = closeErr
-
-			break
+			return total, nil
 		}
-
 		lastErr = readErr
 	}
+	return total, fmt.Errorf("read remote image at offset %d: %w", offset+int64(total), lastErr)
+}
 
-	if total != wanted {
-		if lastErr == nil {
-			lastErr = io.ErrUnexpectedEOF
-		}
+type transferStats struct {
+	mu           sync.Mutex
+	last         time.Time
+	bytes, prior int64
+}
 
-		return total, fmt.Errorf("read remote image at offset %d: %w", offset+int64(total), lastErr)
+type transferWriter struct {
+	ctx   context.Context
+	stats *transferStats
+}
+
+func (w transferWriter) Write(p []byte) (int, error) {
+	s := w.stats
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.bytes += int64(len(p))
+	if elapsed := time.Since(s.last); elapsed >= time.Second && s.bytes >= 64<<10 {
+		rate := float64(s.bytes-s.prior) / elapsed.Seconds()
+		reportProgress(w.ctx, fmt.Sprintf("正在下载 Apple 组件 · %.1f MiB · %.2f MiB/s", float64(s.bytes)/(1<<20), rate/(1<<20)))
+		s.last, s.prior = time.Now(), s.bytes
 	}
+	return len(p), nil
+}
 
-	if r.journal != nil {
-		r.journal.store(data, offset)
-	}
-	return total, nil
+func (s *transferStats) retry(ctx context.Context, attempt int, delay time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	reportProgress(ctx, fmt.Sprintf("正在重试 Apple 组件下载（%d/%d，等待 %g 秒）", attempt, remoteReadAttempts-1, delay.Seconds()))
 }

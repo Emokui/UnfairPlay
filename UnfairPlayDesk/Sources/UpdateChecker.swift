@@ -9,6 +9,10 @@ import Combine
     }
     static let releaseURL = URL(string: "https://github.com/Emokui/UnfairPlay/releases/latest")!
     @Published private(set) var available: String?
+    @Published private(set) var confirmedCurrent = false
+    var statusText: String {
+        message ?? (confirmedCurrent ? "当前已是最新版本。" : "尚未完成正式版本检查。")
+    }
     @Published private(set) var checking = false
     @Published private(set) var message: String?
     private var checkedAutomatically = false
@@ -27,6 +31,7 @@ import Combine
         guard !checking, manual || !checkedAutomatically else { return }
         checkedAutomatically = true
         checking = true
+        confirmedCurrent = false
         message = nil
         defer { checking = false }
         let localVersion = versionProvider()
@@ -36,6 +41,7 @@ import Combine
             request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
             request.setValue("UnfairPlay/\(localVersion)", forHTTPHeaderField: "User-Agent")
             let (data, response) = try await fetch(request)
+            try Task.checkCancellation()
             guard let http = response as? HTTPURLResponse else {
                 throw DeskError("暂时无法获取更新，请稍后重试。")
             }
@@ -62,9 +68,16 @@ import Combine
                 available = nil
                 return
             }
+            guard Self.parse(release.tag) != nil, Self.parse(localVersion) != nil else {
+                throw DeskError("无法识别版本号，请稍后重试。")
+            }
             available = Self.isNewer(release.tag, than: localVersion) ? release.tag : nil
+            confirmedCurrent = available == nil
         } catch {
-            if Task.isCancelled || (error as? URLError)?.code == .cancelled { return }
+            if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
+                message = "检查更新已取消，请重试。"
+                return
+            }
             if let deskError = error as? DeskError {
                 message = deskError.localizedDescription
             } else if error is DecodingError {
@@ -75,18 +88,20 @@ import Combine
         }
     }
 
+    private static func parse(_ version: String) -> (numbers: [Int], prerelease: Bool)? {
+        var text = version.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix("v") || text.hasPrefix("V") { text.removeFirst() }
+        let build = text.split(separator: "+", omittingEmptySubsequences: false)
+        guard build.count <= 2, build.allSatisfy({ !$0.isEmpty }), let core = build.first else { return nil }
+        let parts = core.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts.allSatisfy({ !$0.isEmpty }), let base = parts.first else { return nil }
+        let components = base.split(separator: ".", omittingEmptySubsequences: false)
+        let numbers = components.compactMap { Int($0) }
+        guard components.count == 3, numbers.count == 3, numbers.allSatisfy({ $0 >= 0 }) else { return nil }
+        return (numbers, parts.count == 2)
+    }
+
     static func isNewer(_ candidate: String, than current: String) -> Bool {
-        func parse(_ version: String) -> (numbers: [Int], prerelease: Bool)? {
-            var text = version.trimmingCharacters(in: .whitespacesAndNewlines)
-            if text.hasPrefix("v") || text.hasPrefix("V") { text.removeFirst() }
-            guard let core = text.split(separator: "+", maxSplits: 1).first else { return nil }
-            let parts = core.split(separator: "-", maxSplits: 1)
-            guard let base = parts.first else { return nil }
-            let components = base.split(separator: ".", omittingEmptySubsequences: false)
-            let numbers = components.compactMap { Int($0) }
-            guard components.count == 3, numbers.count == 3, numbers.allSatisfy({ $0 >= 0 }) else { return nil }
-            return (numbers, parts.count == 2)
-        }
         guard let remote = parse(candidate), let local = parse(current) else { return false }
         if remote.numbers != local.numbers { return local.numbers.lexicographicallyPrecedes(remote.numbers) }
         return local.prerelease && !remote.prerelease

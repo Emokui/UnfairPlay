@@ -3,6 +3,7 @@ package assets
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -10,6 +11,8 @@ import (
 )
 
 const rangeJournalLimit = 64 << 20
+const partsJournalName = "restore-26A434-parts-v1.bin"
+const partsJournalLimit = 512 << 20
 const rangeRecordHeader = 44
 
 type rangeKey struct {
@@ -22,35 +25,56 @@ type rangeRecord struct {
 }
 type rangeJournal struct {
 	sync.Mutex
-	file    *os.File
-	records map[rangeKey]rangeRecord
-	end     int64
+	file      *os.File
+	records   map[rangeKey]rangeRecord
+	end       int64
+	limit     int64
+	maxRecord int
 }
 
-// Persist small, public restore-image metadata reads, not app/account data.
-// Asset preparation holds the cross-process lock while this file is open.
+// Keep the existing small metadata index compatible. The separate, bounded
+// journal holds complete network ranges only until the final cache is installed.
+// Asset preparation holds the cross-process lock while either file is open.
 func openRangeJournal() (*rangeJournal, error) {
 	directory, err := cacheDirectory()
 	if err != nil {
 		return nil, err
 	}
-	file, err := os.OpenFile(filepath.Join(filepath.Dir(directory), "restore-26A434-index-v1.bin"), os.O_CREATE|os.O_RDWR, 0600)
+	return openJournalFile(filepath.Join(filepath.Dir(directory), "restore-26A434-index-v1.bin"), rangeJournalLimit, remoteSmallReadSize)
+}
+
+func openJournalFile(path string, limit int64, maxRecord int) (*rangeJournal, error) {
+	before, err := os.Lstat(path)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	flags := os.O_RDWR
+	if before == nil {
+		flags |= os.O_CREATE | os.O_EXCL
+	} else if !before.Mode().IsRegular() {
+		return nil, errors.New("invalid download cache file")
+	}
+	file, err := os.OpenFile(path, flags, 0600)
 	if err != nil {
 		return nil, err
 	}
-	journal := &rangeJournal{file: file, records: make(map[rangeKey]rangeRecord)}
+	journal := &rangeJournal{limit: limit, maxRecord: maxRecord, file: file, records: make(map[rangeKey]rangeRecord)}
 	header := make([]byte, rangeRecordHeader)
 	info, err := file.Stat()
 	if err != nil {
 		file.Close()
 		return nil, err
 	}
-	for journal.end < rangeJournalLimit {
+	if before != nil && !os.SameFile(info, before) {
+		file.Close()
+		return nil, errors.New("download cache changed")
+	}
+	for journal.end < limit {
 		if _, err := file.ReadAt(header, journal.end); err != nil {
 			break
 		}
 		offset, length := int64(binary.LittleEndian.Uint64(header)), binary.LittleEndian.Uint32(header[8:])
-		if offset < 0 || length == 0 || length > remoteSmallReadSize || journal.end+rangeRecordHeader+int64(length) > rangeJournalLimit {
+		if offset < 0 || length == 0 || length > uint32(maxRecord) || journal.end+rangeRecordHeader+int64(length) > limit {
 			break
 		}
 		record := rangeRecord{position: journal.end + rangeRecordHeader}
@@ -69,7 +93,7 @@ func openRangeJournal() (*rangeJournal, error) {
 }
 
 func (j *rangeJournal) read(data []byte, offset int64) bool {
-	if len(data) > remoteSmallReadSize {
+	if len(data) > j.maxRecord {
 		return false
 	}
 	j.Lock()
@@ -83,12 +107,12 @@ func (j *rangeJournal) read(data []byte, offset int64) bool {
 }
 
 func (j *rangeJournal) store(data []byte, offset int64) {
-	if len(data) == 0 || len(data) > remoteSmallReadSize {
+	if len(data) == 0 || len(data) > j.maxRecord {
 		return
 	}
 	j.Lock()
 	defer j.Unlock()
-	if j.end+rangeRecordHeader+int64(len(data)) > rangeJournalLimit {
+	if j.end+rangeRecordHeader+int64(len(data)) > j.limit {
 		return
 	}
 	digest := sha256.Sum256(data)

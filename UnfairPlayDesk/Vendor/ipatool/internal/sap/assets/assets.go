@@ -189,6 +189,7 @@ func loadBundle(ctx context.Context) (Bundle, error) {
 		reportProgress(ctx, "已复用 Apple 组件缓存")
 		return bundle, nil
 	}
+	componentStep(ctx, 0)
 	reportProgress(ctx, "正在准备 Apple 组件缓存")
 	unlock, err := cachelock.Acquire(ctx, filepath.Join(filepath.Dir(directory), ".prepare.lock"))
 	if err != nil {
@@ -196,6 +197,7 @@ func loadBundle(ctx context.Context) (Bundle, error) {
 	}
 	defer unlock()
 	if bundle, found := loadCachedBundle(directory); found {
+		componentStep(ctx, len(requiredFiles)+2)
 		return bundle, nil
 	}
 	bundle, err := resolveRemoteImage(ctx)
@@ -207,6 +209,12 @@ func loadBundle(ctx context.Context) (Bundle, error) {
 		return Bundle{}, fmt.Errorf("cache Apple SAP assets: %w", err)
 	}
 
+	componentStep(ctx, len(requiredFiles)+2)
+	// Drop temporary ranges only after the verified bundle is safely persisted.
+	partsPath := filepath.Join(filepath.Dir(directory), partsJournalName)
+	if info, err := os.Lstat(partsPath); err == nil && info.Mode().IsRegular() {
+		_ = os.Remove(partsPath)
+	}
 	return markBundleVerified(bundle), nil
 }
 
