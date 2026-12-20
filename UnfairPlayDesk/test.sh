@@ -21,6 +21,12 @@ PROJECT_DIR="$PWD"
 GO_TOOL="${DESK_GO_BINARY:-$PWD/build/go-runtime/go/bin/go}"
 if [[ ! -x "$GO_TOOL" ]]; then GO_TOOL="$(command -v go)"; fi
 (
+ cd LANInstaller
+ export GOCACHE="$PROJECT_DIR/build/go-cache" GOMODCACHE="$PROJECT_DIR/build/go-mod"
+ "$GO_TOOL" vet ./...
+ "$GO_TOOL" test -count=1 -race ./...
+)
+(
  cd Vendor/ipatool
  export CLANG_MODULE_CACHE_PATH="$PROJECT_DIR/build/clang-cache" GOCACHE="$PROJECT_DIR/build/go-cache" GOMODCACHE="$PROJECT_DIR/build/go-mod"
  "$GO_TOOL" vet ./cmd ./pkg/... ./internal/...

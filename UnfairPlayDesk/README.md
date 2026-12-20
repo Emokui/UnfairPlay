@@ -1,4 +1,4 @@
-# UnfairPlay 1.6.2（本地构建）
+# UnfairPlay 1.6.3（本地构建）
 
 UnfairPlay 是面向 Apple 芯片 Mac 的 App Store 应用搜索、IPA 下载与本地处理工具。最低部署目标为 macOS 14.0。
 
@@ -6,7 +6,15 @@ UnfairPlay 是面向 Apple 芯片 Mac 的 App Store 应用搜索、IPA 下载与
 
 ## 使用
 
-退出旧版本后，打开项目目录中的 UnfairPlay-1.6.2.app。升级时沿用已有账户档案与模型。
+退出旧版本后，打开项目目录中的 UnfairPlay-1.6.3.app。升级时沿用已有账户档案与模型。
+
+### 一键安装
+
+在下载记录中点二维码图标，或在文件列表中单选一个 IPA，点「一键安装」。让 Mac 和 iPhone 连接同一可信局域网，确认 Mac 的地址后生成二维码。用 iPhone 扫码，在 Safari 中点「安装到 iPhone」，核对系统显示的应用信息。安装结果以 iPhone 为准。
+
+- 链接有效期为 15 分钟。在传输完成前请保持 Mac 唤醒和窗口开启。停止服务或退出应用会中断传输。
+- 点击安装后，第三方服务 `api.palera.in` 会收到应用名称、标识符、版本和临时局域网文件地址，用于生成安装清单。手机需要能访问该服务。IPA 文件通过局域网 HTTP 传输，未加密。同网段内获得二维码的人可以请求文件，请勿公开二维码或用于保密应用。
+- 只安装你有权使用的应用。iOS 会验证签名和授权，部分设备、网络或应用可能不支持这种安装方式。
 
 ### 界面和快捷键
 
@@ -67,14 +75,14 @@ UnfairPlay 是面向 Apple 芯片 Mac 的 App Store 应用搜索、IPA 下载与
 
 本次桌面构建使用 arm64 Swift 6.4.2、Swift 5 语言模式及 macOS 27.2 SDK。构建前先检查 SwiftUI 和 AppKit 导入。若 27.2 SDK 的 AXRequest.h 引用了缺失的 AXTechnology.h，脚本仅对本次编译添加 `Compatibility/MacOSX27.2` 下的类型声明。完整 SDK 直接使用系统头文件。
 
-如只修改了桌面界面并保留了可信的上一版本，可复用其内置工具。
+桌面构建会重新编译主程序和局域网安装服务。其他内置工具可复用已核验的上一版应用包，需要使用 Go 和 Swift 编译环境。
 
 ```sh
-./build.sh --desktop-only ../UnfairPlay-1.6.0.app
+./build.sh --desktop-only ../UnfairPlay-1.6.2.app
 ./test-desktop.sh
 ```
 
-桌面回归使用模拟文件、网络响应和进度事件。完整构建及测试方式如下。
+桌面回归使用模拟文件、网络响应和进度事件。连接可信局域网并进入 Mac 图形会话后，可运行 `./test-lan.sh` 验证二维码、临时服务和模拟文件传输。完整构建及测试方式如下。
 
 需要 Apple 芯片 Mac、Xcode Command Line Tools、Python 3 与 Go 1.26.5 或更新版本。Go 默认读取 `build/go-runtime/go/bin/go` 或 PATH，也可通过 `DESK_GO_BINARY` 指定。默认从 `Vendor/unfairplay` 的固定版本源码编译引擎与模型校验器，不依赖旧的 `unfairplay-tools` 目录。也可用 `./build.sh /path/to/tools` 指定现有引擎目录；不会放宽其解密校验逻辑。
 
@@ -95,5 +103,5 @@ go test -count=1 ./cmd ./pkg/keychain ./pkg/http ./pkg/appstore ./internal/cache
 软件包只读自检：
 
 ```sh
-"../UnfairPlay-1.6.2.app/Contents/MacOS/UnfairPlayDesk" --self-check
+"../UnfairPlay-1.6.3.app/Contents/MacOS/UnfairPlayDesk" --self-check
 ```
