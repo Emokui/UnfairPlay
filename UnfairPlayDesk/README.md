@@ -82,7 +82,7 @@ UnfairPlay 是面向 Apple 芯片 Mac 的 App Store 应用搜索、IPA 下载与
 ./test-desktop.sh
 ```
 
-桌面回归使用模拟文件、网络响应和进度事件。连接可信局域网并进入 Mac 图形会话后，可运行 `./test-lan.sh` 验证二维码、临时服务和模拟文件传输。完整构建及测试方式如下。
+桌面回归使用模拟文件、网络响应和进度事件。连接可信局域网并进入 Mac 图形会话后，可运行 `zsh test-lan.sh` 验证二维码、临时服务和模拟文件传输。完整构建及测试方式如下。
 
 需要 Apple 芯片 Mac、Xcode Command Line Tools、Python 3 与 Go 1.26.5 或更新版本。Go 默认读取 `build/go-runtime/go/bin/go` 或 PATH，也可通过 `DESK_GO_BINARY` 指定。默认从 `Vendor/unfairplay` 的固定版本源码编译引擎与模型校验器，不依赖旧的 `unfairplay-tools` 目录。也可用 `./build.sh /path/to/tools` 指定现有引擎目录；不会放宽其解密校验逻辑。
 
