@@ -34,4 +34,4 @@
 - 一键安装依赖 api.palera.in。点击安装会将应用名称、标识符、版本及临时局域网文件地址交给该服务。服务可用性和清单内容受第三方控制。IPA 通过未加密的局域网 HTTP 传输，持码的同网段设备可请求文件，请在可信网络使用。
 - Mac 显示的是发送状态。手机系统的安装、首次启动和账号授权结果以 iPhone 为准。文件系统不提供内容版本时会保留严格核对。多区间合并在同一 HTTP 响应中的请求可能不会触发完成提示。
 
-[更新日志](UnfairPlayDesk/CHANGELOG.md) · [使用说明](UnfairPlayDesk/README.md) · [SHA-256 校验文件](UnfairPlay-1.6.3-SHA256SUMS.txt)
+[更新日志](UnfairPlayDesk/CHANGELOG.md) · [使用说明](UnfairPlayDesk/README.md) · [v1.6.3 发布页与 SHA-256](https://github.com/Emokui/UnfairPlay/releases/tag/v1.6.3)
