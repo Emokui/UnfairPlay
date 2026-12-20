@@ -110,8 +110,8 @@ enum IPAStatusScanner {
             for file in files {
                 if Task.isCancelled { return result }
                 guard let stamp = try? Core.fileStamp(file.resolvingSymlinksInPath()) else { continue }
-                if let entry = cached[file], entry.stamp == stamp {
-                    result[file] = entry
+                if let entry = cached[file], entry.stamp.matchesIPA(stamp) {
+                    result[file] = entry.saved(at: file, stamp: stamp)
                 } else {
                     pending.append((file, stamp))
                 }
@@ -122,7 +122,8 @@ enum IPAStatusScanner {
                 let items = pending[start..<min(start + 24, pending.count)]
                 let paths = items.map { $0.0.path }
                 let responses = inspect(paths, tools: tools, scan: scan)
-                for (file, stamp) in items where (try? Core.fileStamp(file.resolvingSymlinksInPath())) == stamp {
+                for (file, initial) in items {
+                    guard let stamp = try? Core.fileStamp(file.resolvingSymlinksInPath()), initial.matchesIPA(stamp) else { continue }
                     if var metadata = responses[file.path] {
                         let icon = metadata.icon.flatMap(thumbnail)
                         metadata.icon = nil

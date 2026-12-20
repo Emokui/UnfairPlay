@@ -203,8 +203,11 @@ struct IPAFolderList: View {
             }.padding(.horizontal, 10).padding(.top, 5)
             ForEach(files, id: \.self) { file in
                 HStack(spacing: 6) {
+                    let pending = statuses[file] == nil && observedFiles[file] == nil && !selected.contains(file)
                     Button { toggle(file) } label: { fileRow(file, selected: selected.contains(file), external: external.contains(file)) }
                         .buttonStyle(.plain).deskHover().accessibilityAddTraits(selected.contains(file) ? .isSelected : [])
+                        .disabled(pending)
+                    if pending { Text("正在核对…").font(.caption).foregroundStyle(.secondary) }
                     if let account = modelHint(file)?.account {
                         Button("切换") { switchAccount(account) }.controlSize(.small)
                             .disabled(!canSwitchAccount).padding(.trailing, 10)

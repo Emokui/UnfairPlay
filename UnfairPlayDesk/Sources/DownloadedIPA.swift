@@ -27,9 +27,10 @@ enum IPAFileFact: Equatable {
         }
         defer { close(fd) }
         var info = stat()
+        let current = read(url)
         guard fstat(fd, &info) == 0, info.st_dev == stamp.device, info.st_ino == stamp.inode,
-              read(url) == fact else { return .unavailable }
-        return fact
+              stamp.matchesIPA(current.stamp) else { return .unavailable }
+        return current
     }
 
     var stamp: Core.FileStamp? {
@@ -74,7 +75,7 @@ struct IPASelection: Equatable {
     @discardableResult mutating func discardChanged(_ facts: [URL: IPAFileFact]) -> Bool {
         let changed = Set(files.filter { file in
             guard let fact = facts[file] else { return false }
-            return stamps[file] != fact.stamp
+            return stamps[file]?.matchesIPA(fact.stamp) != true
         })
         guard !changed.isEmpty else { return false }
         remove(changed)
@@ -164,13 +165,11 @@ struct DownloadedIPA: Codable, Identifiable {
     var id: String { url.standardizedFileURL.path }
 
     // macOS can attach extended attributes after save. That advances ctime
-    // without modifying the file. Only download history tolerates this drift.
+    // without modifying the file. Destructive actions require separate checks.
     func matchesDownload(_ current: Core.FileStamp) -> Bool {
         guard let stamp else { return false }
-        return stamp.device == current.device && stamp.inode == current.inode
-            && stamp.mode == current.mode && current.mode & S_IFMT == S_IFREG
-            && stamp.size == current.size && stamp.modifiedSeconds == current.modifiedSeconds
-            && stamp.modifiedNanos == current.modifiedNanos
+        if stamp.generation != nil, current.generation != nil { return stamp.matchesIPA(current) }
+        return stamp.matchesRegularFile(current)
     }
 
     private func validate(_ fact: IPAFileFact) -> (stamp: Core.FileStamp?, issue: String?) {

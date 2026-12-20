@@ -15,8 +15,23 @@ enum Core {
     struct FileStamp: Equatable, Codable {
         let device: dev_t, inode: ino_t, size: off_t, mode: mode_t
         let modifiedSeconds: Int, modifiedNanos: Int, changedSeconds: Int, changedNanos: Int
+        var generation: Data? = nil
+
+        func matchesIPA(_ current: FileStamp?) -> Bool {
+            guard let current, matchesRegularFile(current) else { return false }
+            if let generation, let next = current.generation { return generation == next }
+            // No version information on this volume. Require a strict stamp.
+            return changedSeconds == current.changedSeconds && changedNanos == current.changedNanos
+        }
+
+        // ctime includes Finder metadata changes, even if no data was written.
+        func matchesRegularFile(_ other: FileStamp) -> Bool {
+            device == other.device && inode == other.inode && mode == other.mode
+                && mode & S_IFMT == S_IFREG && size == other.size
+                && modifiedSeconds == other.modifiedSeconds && modifiedNanos == other.modifiedNanos
+        }
     }
-    static func fileStamp(_ url: URL) throws -> FileStamp? {
+    private static func rawStamp(_ url: URL) throws -> FileStamp? {
         var info = stat()
         guard lstat(url.path, &info) == 0 else {
             if errno == ENOENT { return nil }
@@ -26,6 +41,23 @@ enum Core {
                          modifiedSeconds: info.st_mtimespec.tv_sec, modifiedNanos: info.st_mtimespec.tv_nsec,
                          changedSeconds: info.st_ctimespec.tv_sec, changedNanos: info.st_ctimespec.tv_nsec)
     }
+    static func fileStamp(_ url: URL) throws -> FileStamp? {
+        guard var stamp = try rawStamp(url) else { return nil }
+        guard stamp.mode & S_IFMT == S_IFREG, url.pathExtension.lowercased() == "ipa" else { return stamp }
+        // Don't combine an earlier inode with a later file's generation.
+        for _ in 0..<2 {
+            guard let generation = contentGeneration(url) else { return stamp }
+            guard let latest = try rawStamp(url) else { return nil }
+            if latest == stamp {
+                stamp.generation = generation
+                return stamp
+            }
+            stamp = latest
+            if stamp.mode & S_IFMT != S_IFREG { break }
+        }
+        return stamp
+    }
+
     static func isMissingFile(_ url: URL) -> Bool {
         var info = stat()
         if fstatat(AT_FDCWD, url.path, &info, 0) == 0 {
@@ -34,21 +66,45 @@ enum Core {
         // Keep references when macOS denies access instead of reporting a missing file.
         return errno == ENOENT || errno == ENOTDIR
     }
+    // Only use a generation read from a fresh URL. URL resource values can
+    // otherwise be cached across a write. Unsupported volumes stay strict.
+    private static func contentGeneration(_ file: URL) -> Data? {
+        let fresh = URL(fileURLWithPath: file.path, isDirectory: false)
+        guard let values = try? fresh.resourceValues(forKeys: [.generationIdentifierKey]),
+              let generation = values.generationIdentifier as? Data, !generation.isEmpty else { return nil }
+        return generation
+    }
+
     static func recycleIPAs(_ files: [URL], expected: [String: FileStamp],
                             move: (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) })
         -> (removed: Set<String>, failures: [String]) {
         var removed = Set<String>()
         var failures: [String] = []
+        var seen = Set<String>()
         for file in files {
             let path = file.standardizedFileURL.path
-            if let issue = IPAFileFact.read(file).issue(expected: expected[path]) {
-                failures.append("\(file.lastPathComponent) — \(issue)，已跳过")
-                continue
+            guard seen.insert(path).inserted else { continue }
+            let fact = IPAFileFact.read(file)
+            if let issue = fact.issue(expected: expected[path]) {
+                // Only allow metadata drift in a batch if both versions are known.
+                guard files.count > 1, let original = expected[path], original.generation != nil,
+                      let actual = fact.stamp, actual.generation != nil, original.matchesIPA(actual),
+                      IPAFileFact.read(file).stamp == actual else {
+                    failures.append("\(file.lastPathComponent) — \(issue)，已跳过")
+                    continue
+                }
             }
             do { try move(file); removed.insert(path) }
             catch { failures.append("\(file.lastPathComponent) — \(error.localizedDescription)") }
         }
         return (removed, failures)
+    }
+
+    static func trashFailureMessage(moved: Int, failures: [String]) -> String {
+        let summary = "已移到废纸篓 \(moved) 份，未移走 \(failures.count) 份。"
+        let details = failures.prefix(4).joined(separator: "\n")
+        let more = failures.count > 4 ? "\n另有 \(failures.count - 4) 份未移走。" : ""
+        return summary + "\n\n" + details + more + "\n\n请核对未移走的文件，重新选择后再试。"
     }
     struct OutputTarget {
         let url: URL

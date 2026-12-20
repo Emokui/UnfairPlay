@@ -55,6 +55,7 @@ struct ContentView: View {
     @ViewState var showAddID = false
     @ViewState var showAccountMenu = false
     @ViewState var pendingLogin: Profile?
+    @ViewState var lanItem: LANItem?
     @ViewState var showDownloads = false
     @StateObject var references = IPAReferenceMonitor()
     @ViewState var downloadedIPAs = DownloadedIPA.load()
@@ -231,6 +232,7 @@ struct ContentView: View {
         .onChange(of: manuallyAddedIPAs) { UserDefaults.standard.set(manuallyAddedIPAs.map(\.path), forKey: "importedIPAPaths") }
         .onChange(of: alertText) { if alertText != nil { selectedReport = nil } }
         .onChange(of: store.error) { if store.error != nil { selectedReport = nil } }
+        .sheet(item: $lanItem) { LANShareSheet(item: $0) }
         .sheet(item: $selectedReport) { IPAReportView(report: $0) }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             refreshIPAReferences()
@@ -305,8 +307,8 @@ struct ContentView: View {
             }
         }
         .sheet(isPresented: Binding(
-            get: { (alertText != nil || store.error != nil) && !showAddID && selectedReport == nil && !runner.canReply },
-            set: { if !$0 && !showAddID && selectedReport == nil && !runner.canReply { dismissDiagnosticAlert() } }
+            get: { (alertText != nil || store.error != nil) && !showAddID && selectedReport == nil && lanItem == nil && !runner.canReply },
+            set: { if !$0 && !showAddID && selectedReport == nil && lanItem == nil && !runner.canReply { dismissDiagnosticAlert() } }
         )) {
             if let detail = alertText ?? store.error {
                 DiagnosticAlertSheet(
@@ -329,8 +331,8 @@ struct ContentView: View {
             }
         }
         .alert("提示", isPresented: Binding(
-            get: { noticeText != nil },
-            set: { if !$0 { noticeText = nil; clearLoginAccount = nil } }
+            get: { noticeText != nil && lanItem == nil },
+            set: { if !$0 && lanItem == nil { noticeText = nil; clearLoginAccount = nil } }
         ), presenting: noticeText) { _ in
             if let account = clearLoginAccount {
                 Button("重新登录") {
@@ -795,6 +797,11 @@ struct ContentView: View {
                     Toggle("处理后直接保存到默认文件夹", isOn: $saveProcessedIPAsDirectly).toggleStyle(.checkbox).font(.system(size: 11))
                         .help(defaultDownloadFolder.path).disabled(runner.busy)
                     Spacer()
+                    Button("一键安装…") {
+                        if let file = inputIPAs.first, let stamp = selectedIPAs.stamps[file] {
+                            lanItem = LANItem(url: file, stamp: stamp)
+                        }
+                    }.controlSize(.small).disabled(inputIPAs.count != 1 || runner.busy)
                     Button("查看解密报告") { if let file = inputIPAs.first { showIPAReport(file) } }.controlSize(.small)
                         .disabled(inputIPAs.count != 1)
                 }
@@ -834,6 +841,35 @@ struct ContentView: View {
             return acceptDroppedFiles(providers)
         }
     }
+    // Both trash entry points must invalidate the same references before
+    // the next refresh. Leave failed items and unrelated selections alone.
+    func completeIPATrash(removed: Set<String>, failures: [String]) {
+        if !removed.isEmpty {
+            manuallyAddedIPAs.removeAll { removed.contains($0.standardizedFileURL.path) }
+            let gone = Set(selectedIPAs.files.filter { removed.contains($0.path) })
+            if !gone.isEmpty { selectedIPAs.remove(gone) }
+            recentIPAOutputs.removeAll { removed.contains($0.standardizedFileURL.path) }
+            for (id, entry) in setupSelections where removed.contains(entry.ipaPath) {
+                setupSelections[id]?.ipaPath = ""
+                setupSelections[id]?.stamp = nil
+            }
+            for path in removed { ipaStatuses[URL(fileURLWithPath: path).standardizedFileURL] = nil }
+            let remaining = downloadedIPAs.filter { !removed.contains($0.id) }
+            if remaining.count != downloadedIPAs.count {
+                downloadedIPAs = remaining
+                DownloadedIPA.save(remaining)
+            }
+        }
+        refreshIPAReferences()
+        ipaFolderRevision += 1
+        if failures.isEmpty {
+            showCompletion("已将 \(removed.count) 份 IPA 移到废纸篓")
+        } else {
+            completionNotice = nil
+            alertText = Core.trashFailureMessage(moved: removed.count, failures: failures)
+        }
+    }
+
     func refreshIPAReferences(periodic: Bool = false) {
         let setupFiles = setupSelections.values.compactMap { item in
             item.ipaPath.isEmpty ? nil : URL(fileURLWithPath: item.ipaPath)
@@ -847,7 +883,7 @@ struct ContentView: View {
             for (id, item) in setup where !item.ipaPath.isEmpty {
                 guard setupSelections[id]?.ipaPath == item.ipaPath, setupSelections[id]?.stamp == item.stamp else { continue }
                 let url = URL(fileURLWithPath: item.ipaPath).standardizedFileURL
-                if let fact = facts[url], fact.stamp != item.stamp {
+                if let fact = facts[url], item.stamp?.matchesIPA(fact.stamp) != true {
                     setupSelections[id]?.ipaPath = ""
                     setupSelections[id]?.stamp = nil
                     if store.selected == id { selectionChangedNotice() }
@@ -1375,7 +1411,7 @@ struct ContentView: View {
                 try Core.privateDirectory(model)
                 guard FileManager.default.fileExists(atPath: app) else { throw DeskError("所选应用已不存在，请重新选择。") }
                 let input = source.resolvingSymlinksInPath()
-                guard IPAFileFact.readable(source).stamp == expected, try Core.fileStamp(input) == expected else {
+                guard expected.matchesIPA(IPAFileFact.readable(source).stamp), expected.matchesIPA(try Core.fileStamp(input)) else {
                     throw DeskError("选择的 IPA 已变化或不可读，请重新选择。")
                 }
                 // The main app can read the chosen file under its own macOS privacy permissions.
@@ -1383,7 +1419,7 @@ struct ContentView: View {
                 let stage = try WorkStage.create(beside: root.appendingPathComponent("setup.ipa"), root: root, accountID: accountID)
                 do {
                     try FileManager.default.copyItem(at: input, to: stage.ipa)
-                    guard IPAFileFact.read(source).stamp == expected else {
+                    guard expected.matchesIPA(IPAFileFact.read(source).stamp) else {
                         throw DeskError("复制期间文件发生变化，请重新选择。")
                     }
                     try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: stage.ipa.path)
@@ -1537,6 +1573,7 @@ struct UnfairPlayDeskApp: App {
                 guard process.terminationStatus == expected else { throw DeskError("内置工具自检失败：\(name)") }
                 return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             }
+            _ = try check("lan-share", args: ["-h"], expected: 0)
             let version = try check("ipatool", args: ["--version"], expected: 0)
             _ = try check("unfairplay", args: ["decrypt", "--help"], expected: 0)
             _ = try check("modelcheck", args: ["--help"], expected: 0)

@@ -190,7 +190,7 @@ extension ContentView {
                     }
                 }.frame(height: min(CGFloat(downloadedIPAs.count) * 58, 290))
             }
-        }.padding(16).frame(width: 396)
+        }.padding(16).frame(width: 426)
             .task(id: downloadedIPAs.isEmpty) {
                 guard !downloadedIPAs.isEmpty else { return }
                 while !Task.isCancelled {
@@ -232,6 +232,15 @@ extension ContentView {
                         }
                     }.disabled(issue != nil || runner.busy || !store.canUseSelected)
                 }
+            Button {
+                withVerifiedFile(entry) { url, stamp in
+                    guard !runner.busy, lanItem == nil else { return }
+                    showDownloads = false
+                    lanItem = LANItem(url: url, stamp: stamp)
+                }
+            } label: { Image(systemName: "qrcode").frame(width: 24, height: 28) }
+            .buttonStyle(.plain).help("一键安装…").accessibilityLabel("一键安装")
+            .disabled(issue != nil || runner.busy)
             Button { openDownloaded(entry) } label: { Image(systemName: "lock.open").frame(width: 24, height: 28) }
                 .buttonStyle(.plain).help("去解密").accessibilityLabel("去解密").disabled(issue != nil || runner.busy)
             Button {
@@ -328,7 +337,7 @@ extension ContentView {
         refreshIPAReferences()
         let entries = verifiedDownloads.filter { item == nil || ($0.id == item?.id && $0.stamp == item?.stamp) }
         // Pin the complete current stamp before showing the confirmation.
-        // Core.recycleIPAs still rejects any subsequent change, including ctime.
+        // Recheck the confirmed files before starting the batch.
         let expected = Dictionary(uniqueKeysWithValues: entries.compactMap { entry in
             entry.verifiedStamp(in: references.facts).map { (entry.id, $0) }
         })
@@ -358,14 +367,7 @@ extension ContentView {
             let outcome = await runner.trashFiles(entries.map(\.url), expected: expected)
             switch outcome {
             case .success(let (removed, failures)):
-                downloadedIPAs.removeAll { removed.contains($0.id) }
-                DownloadedIPA.save(downloadedIPAs)
-                refreshIPAReferences()
-                ipaFolderRevision += 1
-                if !failures.isEmpty {
-                    let details = failures.prefix(4).joined(separator: "\n")
-                    alertText = "\(failures.count) 个 IPA 未能移到废纸篓，记录已保留。\n\n" + details
-                }
+                completeIPATrash(removed: removed, failures: failures)
             case .failure(let error):
                 alertText = error.localizedDescription
             }

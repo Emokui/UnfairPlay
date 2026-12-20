@@ -73,11 +73,18 @@ extension ContentView {
                 selectionChangedNotice()
                 return
             }
-            confirmSelectedTrash(snapshot.files, expected: snapshot.expected)
+            // Pin the latest verified full stamp for the confirmation, without
+            // changing the user's selected identity while scans are in flight.
+            let expected = Dictionary(uniqueKeysWithValues: snapshot.files.compactMap { file in
+                facts[file]?.stamp.map { (file.path, $0) }
+            })
+            guard expected.count == snapshot.files.count else { selectionChangedNotice(); return }
+            confirmSelectedTrash(snapshot, expected: expected)
         }
     }
 
-    private func confirmSelectedTrash(_ files: [URL], expected: [String: Core.FileStamp]) {
+    private func confirmSelectedTrash(_ snapshot: IPASelection, expected: [String: Core.FileStamp]) {
+        let files = snapshot.files
         let confirmation = NSAlert()
         confirmation.alertStyle = .warning
         confirmation.messageText = "将选中的 \(files.count) 份 IPA 移到废纸篓？"
@@ -88,23 +95,11 @@ extension ContentView {
         guard confirmation.runModal() == .alertSecondButtonReturn else { return }
 
         Task { @MainActor in
-            guard !runner.busy, inputIPAs == files, selectedIPAs.expected == expected else { return }
+            guard !runner.busy, selectedIPAs == snapshot else { return }
             let outcome = await runner.trashFiles(files, expected: expected)
             switch outcome {
             case .success(let (removed, failures)):
-                manuallyAddedIPAs.removeAll { removed.contains($0.path) }
-                selectedIPAs.remove(Set(files.filter { removed.contains($0.path) }))
-                recentIPAOutputs.removeAll { removed.contains($0.path) }
-                let remainingDownloads = downloadedIPAs.filter { !removed.contains($0.id) }
-                if remainingDownloads.count != downloadedIPAs.count {
-                    downloadedIPAs = remainingDownloads
-                    DownloadedIPA.save(remainingDownloads)
-                }
-                refreshIPAReferences()
-                ipaFolderRevision += 1
-                if !failures.isEmpty {
-                    alertText = "\(failures.count) 份 IPA 未能移到废纸篓。\n\n" + failures.prefix(4).joined(separator: "\n")
-                }
+                completeIPATrash(removed: removed, failures: failures)
             case .failure(let error):
                 alertText = error.localizedDescription
             }
@@ -174,7 +169,7 @@ extension ContentView {
                 do {
                     let fact = await Task.detached(priority: .userInitiated) { IPAFileFact.readable(input) }.value
                     if runner.cancelled { cancelled = true; break }
-                    guard fact.issue(expected: snapshot.stamps[input]) == nil else {
+                    guard snapshot.stamps[input]?.matchesIPA(fact.stamp) == true else {
                         if selectedIPAs.stamps[input] == snapshot.stamps[input] { selectedIPAs.remove([input]) }
                         throw DeskError("所选文件已变化或不可读，请核对后重新选择。")
                     }

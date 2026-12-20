@@ -70,7 +70,7 @@ struct IPAFolderScan: Equatable {
         var baseline = cache()
         let oldCount = baseline.count
         for file in files where baseline[file]?.stamp == before[file]?.stamp {
-            if baseline[file]?.stamp != facts[file]?.stamp { baseline[file] = nil }
+            if baseline[file]?.stamp.matchesIPA(facts[file]?.stamp) != true { baseline[file] = nil }
         }
         if baseline.count != oldCount { apply(baseline) }
         var reusable = baseline
@@ -89,8 +89,8 @@ struct IPAFolderScan: Equatable {
                 guard let stamp = fact.stamp else { continue }
                 // Partial responses may omit an unchanged file. Reuse only the
                 // entry that still matches the on-disk file at merge time.
-                if let next = scanned[file], next.stamp == stamp { verified[file] = next }
-                else if let old = prior[file], old.stamp == stamp { verified[file] = old }
+                if let next = scanned[file], next.stamp.matchesIPA(stamp) { verified[file] = next.saved(at: file, stamp: stamp) }
+                else if let old = prior[file], old.stamp.matchesIPA(stamp) { verified[file] = old.saved(at: file, stamp: stamp) }
             }
             return (verified, latest)
         }.value
