@@ -105,6 +105,8 @@ struct SearchQuery {
     @Published var details: [String: CatalogVersion] = [:]
     @Published var metadataError: String?
     @Published var purchaseStatus: [String: CatalogPurchaseStatus] = [:]
+    @Published private(set) var purchaseStatusByAccount: [UUID: [String: CatalogPurchaseStatus]] = [:]
+    private(set) var activeAccountID: UUID?
     @Published private var directLookup: (id: String, country: String, app: CatalogApp?)?
     private var task: Task<Void, Never>?
     private var generation = UUID()
@@ -134,10 +136,44 @@ struct SearchQuery {
     private func clearAccountVersionSelection() {
         selectedVersion = ""; details = [:]; metadataError = nil
     }
-    func changeAccount() {
+    func changeAccount(_ accountID: UUID? = nil) {
         usesManualCountry = false
-        purchaseStatus = [:]
+        activeAccountID = accountID
+        purchaseStatus = accountID.flatMap { purchaseStatusByAccount[$0] } ?? [:]
         clearAccountVersionSelection()
+    }
+    func recordPurchaseStatus(_ status: CatalogPurchaseStatus?, for appID: String, accountID: UUID?) {
+        guard let accountID else {
+            purchaseStatus[appID] = status
+            return
+        }
+        var entries = purchaseStatusByAccount[accountID] ?? [:]
+        entries[appID] = status
+        if entries.isEmpty {
+            purchaseStatusByAccount.removeValue(forKey: accountID)
+        } else {
+            purchaseStatusByAccount[accountID] = entries
+        }
+        if activeAccountID == accountID {
+            purchaseStatus[appID] = status
+        }
+    }
+    func purchaseStatus(for appID: String, accountID: UUID?) -> CatalogPurchaseStatus? {
+        guard let accountID else { return purchaseStatus[appID] }
+        if activeAccountID == accountID, let live = purchaseStatus[appID] {
+            return live
+        }
+        return purchaseStatusByAccount[accountID]?[appID]
+    }
+    func clearPurchaseStatus(for accountID: UUID?) {
+        if let accountID {
+            purchaseStatusByAccount.removeValue(forKey: accountID)
+            if activeAccountID == accountID {
+                purchaseStatus = [:]
+            }
+        } else {
+            purchaseStatus = [:]
+        }
     }
     func selectCountry(_ code: String) {
         usesManualCountry = true

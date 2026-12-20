@@ -10,9 +10,9 @@ private extension Notification.Name {
 }
 
 enum Page: String, CaseIterable, Identifiable {
-    case account = "账户与模型", download = "搜索与下载", decrypt = "解密与验证"
+    case account = "账户与模型", download = "搜索与下载", decrypt = "解密与验证", device = "设备与永签"
     var id: String { rawValue }
-    var icon: String { switch self { case .account: "person.crop.circle"; case .download: "arrow.down.circle"; case .decrypt: "lock.open" } }
+    var icon: String { switch self { case .account: "person.crop.circle"; case .download: "arrow.down.circle"; case .decrypt: "lock.open"; case .device: "iphone" } }
 }
 
 private struct ModelSetupSelection {
@@ -47,15 +47,28 @@ struct ContentView: View {
     @ViewState private var components = ComponentStatus()
     @StateObject var catalog = DownloadCatalog()
     @StateObject var updates = UpdateChecker()
+    @ObservedObject var theme = DeskTheme.shared
+    @StateObject var deviceScanner = DeviceScanner()
+    @ViewState var deviceSelection: DeviceIPASelection?
+    @ViewState var draggingDeviceIPA = false
+    @AppStorage("autoSyncBeforeDeviceInstall") var autoSyncBeforeDeviceInstall = false
+    @AppStorage("airfairPrivacyAccepted") var airfairPrivacyAccepted = false
+    @AppStorage("keepConvertedC1F2IPA") var keepConvertedC1F2IPA = true
     @AppStorage("deskAppearance") var appearance = "system"
     @ViewState var showUpdateDetails = false
     @ViewState var page: Page = .account
     @ViewState var profileName = ""
     @ViewState var newAppleID = ""
     @ViewState var showAddID = false
+    @ViewState var renamingProfile: Profile?
+    @ViewState var renameDraft = ""
+    @FocusState private var renameFocused: Bool
     @ViewState var showAccountMenu = false
     @ViewState var pendingLogin: Profile?
     @ViewState var lanItem: LANItem?
+    @ViewState var trashRequest: TrashRequest?
+    @ViewState var confirmationPrompt: DeskConfirmationPrompt?
+    @ViewState var downloadHistoryFilter = ""
     @ViewState var showDownloads = false
     @StateObject var references = IPAReferenceMonitor()
     @ViewState var downloadedIPAs = DownloadedIPA.load()
@@ -77,7 +90,7 @@ struct ContentView: View {
     var smooth: Animation? { reduceMotion ? nil : .easeInOut(duration: 0.18) }
     @ViewState var query = SearchQuery()
     @ViewState var showAppDetails = false
-    @ViewState var purchasePageAppID: String?
+    @ViewState var purchasePageTarget: (accountID: UUID?, appID: String)?
     @ViewState var showModelSetup = false
     @ViewState var showVersionEntry = false
     @ViewState var preventAppStoreUpdates = false
@@ -105,11 +118,6 @@ struct ContentView: View {
     @ViewState var sessionStates: [UUID: Core.SessionAvailability] = [:]
     @ViewState var verifiedAccounts: [UUID: Core.FileStamp] = [:]
     @ViewState var sessionRefresh = UUID()
-    @ViewState var showClearConfirmation = false
-    @ViewState var accountToDeleteModel: Profile?
-    @ViewState var showDeleteModelConfirmation = false
-    @ViewState var accountToDelete: Profile?
-    @ViewState var showDeleteAccountConfirmation = false
     var appPath: String {
         get { store.selected.flatMap { setupSelections[$0]?.appPath } ?? "" }
         nonmutating set {
@@ -180,6 +188,8 @@ struct ContentView: View {
                         downloadView
                     case .decrypt:
                         decryptView
+                    case .device:
+                        deviceView
                     case .account:
                         ScrollView {
                             accountView.frame(maxWidth: DeskAppearance.contentWidth, alignment: .leading).frame(maxWidth: .infinity)
@@ -191,7 +201,8 @@ struct ContentView: View {
                     .padding(.horizontal, 28).frame(maxWidth: .infinity, maxHeight: .infinity)
             }.frame(maxWidth: .infinity, maxHeight: .infinity).background(DeskAppearance.background)
         }.frame(minWidth: 900, minHeight: 650).font(.system(size: 12)).tint(DeskAppearance.accent)
-        .preferredColorScheme(appearance == "dark" ? .dark : appearance == "light" ? .light : nil)
+        .environment(\.colorScheme, theme.isDark ? .dark : .light)
+        .preferredColorScheme(theme.isDark ? .dark : .light)
     }
 
     private var activeWorkspace: some View {
@@ -212,6 +223,7 @@ struct ContentView: View {
             if UserDefaults.standard.object(forKey: "saveProcessedIPAsDirectly") == nil {
                 UserDefaults.standard.set(saveIPAsDirectly, forKey: "saveProcessedIPAsDirectly")
             }
+            catalog.changeAccount(store.selected)
             DeskAppearance.apply(appearance)
             refreshSessions()
             refreshIPAReferences()
@@ -230,14 +242,68 @@ struct ContentView: View {
         .onChange(of: downloadedIPAs.map(\.id)) { refreshIPAReferences() }
         .onChange(of: selectedIPAs) { refreshIPAReferences() }
         .onChange(of: manuallyAddedIPAs) { UserDefaults.standard.set(manuallyAddedIPAs.map(\.path), forKey: "importedIPAPaths") }
-        .onChange(of: alertText) { if alertText != nil { selectedReport = nil } }
-        .onChange(of: store.error) { if store.error != nil { selectedReport = nil } }
+        .onChange(of: alertText) { if alertText != nil { selectedReport = nil; trashRequest = nil; confirmationPrompt = nil; renamingProfile = nil } }
+        .onChange(of: store.error) { if store.error != nil { selectedReport = nil; trashRequest = nil; confirmationPrompt = nil; renamingProfile = nil } }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didMountNotification)) { _ in
+            guard store.storageReady else { return }
+            let root = store.root
+            Task.detached(priority: .utility) {
+                // Pending jobs remain registered if another volume is still offline.
+                try? WorkStage.recover(root: root)
+            }
+        }
         .sheet(item: $lanItem) { LANShareSheet(item: $0) }
         .sheet(item: $selectedReport) { IPAReportView(report: $0) }
+        .sheet(item: $trashRequest) { req in
+            TrashConfirmationSheet(
+                request: req,
+                confirm: { performConfirmedTrash(req) },
+                cancel: { trashRequest = nil }
+            )
+        }
+        .sheet(item: $confirmationPrompt) { prompt in
+            DeskConfirmationSheet(prompt: prompt, dismiss: { confirmationPrompt = nil })
+        }
+        .sheet(item: $renamingProfile) { account in
+            VStack(spacing: 13) {
+                DeskSheetHeader(
+                    symbol: "pencil",
+                    title: "更改显示名称",
+                    message: "仅修改此账户在本地界面中的展示名称，不影响登录会话与模型。",
+                    subtitle: account.appleID ?? account.requestedAppleID ?? ""
+                )
+                TextField("显示名称", text: $renameDraft)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.large)
+                    .focused($renameFocused)
+                    .onSubmit { submitProfileRename(account) }
+                    .padding(.vertical, 4)
+                HStack(spacing: 10) {
+                    if let identity = account.appleID ?? account.requestedAppleID,
+                       !identity.isEmpty,
+                       renameDraft.trimmingCharacters(in: .whitespacesAndNewlines) != identity {
+                        Button("使用 Apple ID") { renameDraft = identity }
+                            .buttonStyle(.link)
+                            .font(.system(size: 11.5))
+                    }
+                    Spacer()
+                    Button("取消", role: .cancel) { renamingProfile = nil; renameDraft = "" }
+                        .keyboardShortcut(.cancelAction)
+                    Button("保存") { submitProfileRename(account) }
+                        .buttonStyle(DeskPrimaryButtonStyle(compact: true))
+                        .disabled(renameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .keyboardShortcut(.defaultAction)
+                }
+            }
+            .padding(24)
+            .frame(width: 380)
+            .onAppear { renameFocused = true }
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             refreshIPAReferences()
             if !runner.busy { refreshSessions() }
-            if page == .decrypt { ipaFolderRevision += 1 }
+            if page == .decrypt || page == .device { ipaFolderRevision += 1 }
+            if page == .device && !runner.busy { deviceScanner.refresh() }
         }
     }
 
@@ -254,16 +320,16 @@ struct ContentView: View {
             if runner.componentsReady { components.finish(success: true) }
         }
         .onChange(of: runner.canReply) {
-            if runner.canReply { showDownloads = false; selectedReport = nil; showOperationDetails = false }
+            if runner.canReply { showDownloads = false; selectedReport = nil; trashRequest = nil; confirmationPrompt = nil; renamingProfile = nil; showOperationDetails = false }
         }
         .onChange(of: store.selected) {
             completionNotice = nil
             showAccountMenu = false
             showModelSetup = false
             showVersionEntry = false; versionDraft = ""; versionFilter = ""
-            purchasePageAppID = nil
+            purchasePageTarget = nil
             refreshIPAReferences()
-            catalog.changeAccount()
+            catalog.changeAccount(store.selected)
             let previousCountry = catalog.country
             syncAccountRegion()
             if page == .download && previousCountry == catalog.country { resumeCatalog() }
@@ -298,8 +364,8 @@ struct ContentView: View {
                 }
             }.padding(24).frame(width: 380).onAppear { addIDFocused = true }
         }
-        .sheet(isPresented: Binding(get: { runner.canReply && !showAddID && selectedReport == nil }, set: { presented in
-            if !presented && runner.canReply && !showAddID && selectedReport == nil { runner.stop() }
+        .sheet(isPresented: Binding(get: { runner.canReply && !showAddID && selectedReport == nil && trashRequest == nil && confirmationPrompt == nil && renamingProfile == nil }, set: { presented in
+            if !presented && runner.canReply && !showAddID && selectedReport == nil && trashRequest == nil && confirmationPrompt == nil && renamingProfile == nil { runner.stop() }
         })) {
             if let prompt = runner.inputPrompt {
                 CredentialSheet(prompt: prompt, account: operationAccount, submit: runner.reply, cancel: runner.stop)
@@ -307,8 +373,8 @@ struct ContentView: View {
             }
         }
         .sheet(isPresented: Binding(
-            get: { (alertText != nil || store.error != nil) && !showAddID && selectedReport == nil && lanItem == nil && !runner.canReply },
-            set: { if !$0 && !showAddID && selectedReport == nil && lanItem == nil && !runner.canReply { dismissDiagnosticAlert() } }
+            get: { (alertText != nil || store.error != nil) && !showAddID && selectedReport == nil && lanItem == nil && trashRequest == nil && confirmationPrompt == nil && renamingProfile == nil && !runner.canReply },
+            set: { if !$0 && !showAddID && selectedReport == nil && lanItem == nil && trashRequest == nil && confirmationPrompt == nil && renamingProfile == nil && !runner.canReply { dismissDiagnosticAlert() } }
         )) {
             if let detail = alertText ?? store.error {
                 DiagnosticAlertSheet(
@@ -331,8 +397,8 @@ struct ContentView: View {
             }
         }
         .alert("提示", isPresented: Binding(
-            get: { noticeText != nil && lanItem == nil },
-            set: { if !$0 && lanItem == nil { noticeText = nil; clearLoginAccount = nil } }
+            get: { noticeText != nil && lanItem == nil && trashRequest == nil && confirmationPrompt == nil && renamingProfile == nil },
+            set: { if !$0 && lanItem == nil && trashRequest == nil && confirmationPrompt == nil && renamingProfile == nil { noticeText = nil; clearLoginAccount = nil } }
         ), presenting: noticeText) { _ in
             if let account = clearLoginAccount {
                 Button("重新登录") {
@@ -353,33 +419,6 @@ struct ContentView: View {
 
     var body: some View {
         workspaceWithSheets
-        .confirmationDialog("清除“\(accountToClear?.name ?? "")”的登录信息？", isPresented: $showClearConfirmation, titleVisibility: .visible) {
-            Button("清除登录信息", role: .destructive) {
-                if let account = accountToClear { clearLogin(account) }
-                accountToClear = nil
-            }
-            Button("取消", role: .cancel) { accountToClear = nil }
-        } message: {
-            Text("清除这个档案保存的登录凭据和 Cookie。模型及其他账户保留；再次下载前需要重新登录。")
-        }
-        .confirmationDialog("删除“\(accountToDeleteModel?.name ?? "")”的当前模型？", isPresented: $showDeleteModelConfirmation, titleVisibility: .visible) {
-            Button("删除模型", role: .destructive) {
-                if let account = accountToDeleteModel { deleteModel(account) }
-                accountToDeleteModel = nil
-            }
-            Button("取消", role: .cancel) { accountToDeleteModel = nil }
-        } message: {
-            Text("该账户档案内的所有已保存模型将移到废纸篓。账户档案、登录信息和其他账户的模型保留。之后需重新初始化或导入模型才能解密。")
-        }
-        .confirmationDialog("删除“\(accountToDelete?.name ?? "")”账户档案？", isPresented: $showDeleteAccountConfirmation, titleVisibility: .visible) {
-            Button("删除此账户档案", role: .destructive) {
-                if let account = accountToDelete { deleteAccount(account) }
-                accountToDelete = nil
-            }
-            Button("取消", role: .cancel) { accountToDelete = nil }
-        } message: {
-            Text("将彻底删除此账户的登录凭据、会话目录、账户档案、模型目录和关联报告，不移入废纸篓，无法撤销。其他账户及已输出的 IPA 保留。")
-        }
     }
     private func startComponentDownload() {
         guard !componentRunner.busy else { return }
@@ -489,7 +528,7 @@ struct ContentView: View {
                     Button { withAnimation(smooth) { page = item } } label: {
                         HStack(spacing: 12) {
                             Image(systemName: item.icon).font(.system(size: 15, weight: .medium)).frame(width: 20)
-                            Text(item.rawValue).font(.system(size: 13, weight: page == item ? .semibold : .regular))
+                            Text(item.rawValue).font(.system(size: 13, weight: page == item ? .semibold : .regular)).lineLimit(1)
                             Spacer(minLength: 0)
                         }.padding(.horizontal, 13).padding(.vertical, 13)
                             .foregroundStyle(page == item ? Color.white : Color.primary.opacity(0.65))
@@ -549,82 +588,332 @@ struct ContentView: View {
             }.font(.system(size: 11)).foregroundStyle(.secondary).padding(.horizontal, 6)
         }.padding(14).frame(width: 192).frame(maxHeight: .infinity).background(DeskAppearance.sidebar)
     }
+    private func profileStoreCode(_ profile: Profile) -> String? {
+        StorefrontRegions.country(forStoreFront: profile.storeFront)
+    }
+
+    private func profileSessionUsable(_ profile: Profile) -> Bool {
+        profile.appleID != nil && profile.loginCleared != true && profile.deletionPending != true
+            && !requiresLogin(profile.id) && sessionStates[profile.id]?.usable == true
+    }
+
+    private func profileSessionWarning(_ profile: Profile) -> Bool {
+        profile.deletionPending == true || requiresLogin(profile.id)
+    }
+
+    @ViewBuilder
+    private func profileAvatarBadge(_ profile: Profile?, size: CGFloat = 28) -> some View {
+        if let profile, let code = profileStoreCode(profile) {
+            Text(code)
+                .font(.system(size: size * 0.38, weight: .bold, design: .rounded))
+                .foregroundStyle(DeskAppearance.accent)
+                .frame(width: size, height: size)
+                .background(DeskAppearance.accent.opacity(0.11), in: RoundedRectangle(cornerRadius: size * 0.3))
+        } else {
+            Image(systemName: "person.crop.circle.fill")
+                .resizable().scaledToFit().frame(width: size, height: size)
+                .foregroundStyle(DeskAppearance.accent.opacity(0.8))
+        }
+    }
+
     var accountSwitcher: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             Button { showAccountMenu.toggle() } label: {
                 HStack(spacing: 8) {
-                    Image(systemName: "person.crop.circle.fill")
-                        .resizable().scaledToFit().frame(width: 28, height: 28)
-                        .foregroundStyle(DeskAppearance.accent.opacity(0.8))
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(store.selectedProfile?.name ?? "暂无账户")
-                            .font(.system(size: 12, weight: .medium)).foregroundStyle(.primary)
+                    profileAvatarBadge(store.selectedProfile, size: 28)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 4) {
+                            Text(store.selectedProfile?.name ?? "暂无账户")
+                                .font(.system(size: 12, weight: .medium)).foregroundStyle(.primary)
+                            if let id = store.selected, store.modelCheckStates[id] == .valid {
+                                Image(systemName: "cube.fill")
+                                    .font(.system(size: 8.5))
+                                    .foregroundStyle(DeskAppearance.accent.opacity(0.85))
+                                    .help("此账户模型已就绪")
+                            }
+                        }
                         if let profile = store.selectedProfile {
-                            Text(shortAccountStatus(profile)).font(.system(size: 11)).foregroundStyle(.secondary)
-                                .help(profileSummary(profile))
+                            HStack(spacing: 4) {
+                                Circle()
+                                    .fill(profileSessionWarning(profile) ? Color.orange : (profileSessionUsable(profile) ? Color.green : Color.secondary.opacity(0.45)))
+                                    .frame(width: 5.5, height: 5.5)
+                                Text(shortAccountStatus(profile)).font(.system(size: 10.5)).foregroundStyle(.secondary)
+                            }
+                            .help(profileSummary(profile))
+                        } else {
+                            Text("点击右侧添加 ID").font(.system(size: 10.5)).foregroundStyle(.secondary)
                         }
                     }.lineLimit(1).truncationMode(.tail).frame(maxWidth: .infinity, alignment: .leading)
-                    Image(systemName: "chevron.up").font(.system(size: 9, weight: .medium)).foregroundStyle(.secondary)
+                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(.tertiary)
                 }.contentShape(Rectangle())
-            }.buttonStyle(.plain).disabled(store.profiles.isEmpty)
-                .help("切换账户").accessibilityLabel("切换账户")
-                .accessibilityValue(store.selectedProfile.map { $0.name + " · " + profileSummary($0) } ?? "暂无账户")
-            Button { showAccountMenu = false; newAppleID = ""; profileName = ""; showAddID = true } label: {
-                Image(systemName: "plus").font(.system(size: 12, weight: .medium))
-                    .frame(width: 24, height: 28)
-                    .background(DeskAppearance.accent.opacity(0.07), in: RoundedRectangle(cornerRadius: 7))
-            }.buttonStyle(.plain).foregroundStyle(DeskAppearance.accent)
-                .help("添加账户").accessibilityLabel("添加账户")
-        }.padding(8).background(DeskAppearance.surface.opacity(0.8), in: RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.primary.opacity(0.035), lineWidth: 1))
-            .disabled(runner.busy || !store.storageReady)
-            .popover(isPresented: $showAccountMenu, arrowEdge: .top) {
+            }
+            .buttonStyle(.plain)
+            .disabled(store.profiles.isEmpty)
+            .help("查看与切换账户会话")
+            .accessibilityLabel("切换账户")
+            .accessibilityValue(store.selectedProfile.map { $0.name + " · " + profileSummary($0) } ?? "暂无账户")
+            .popover(isPresented: $showAccountMenu, arrowEdge: .trailing) {
                 accountMenuContents.onExitCommand { showAccountMenu = false }
             }
+
+            Button { showAccountMenu = false; newAppleID = ""; profileName = ""; showAddID = true } label: {
+                Image(systemName: "plus").font(.system(size: 12, weight: .semibold))
+                    .frame(width: 24, height: 28)
+                    .background(DeskAppearance.accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(DeskAppearance.accent)
+            .help("添加新 Apple ID")
+            .accessibilityLabel("添加账户")
+        }
+        .padding(8)
+        .background(DeskAppearance.surface.opacity(0.85), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.primary.opacity(0.04), lineWidth: 1))
+        .disabled(runner.busy || !store.storageReady)
     }
+
     private func profileSummary(_ profile: Profile) -> String {
         let region = StorefrontRegions.country(forStoreFront: profile.storeFront).map { StorefrontRegions.name(for: $0) }
         return [region, accountStatus(profile)].compactMap { $0 }.joined(separator: " · ")
     }
-    var accountMenuContents: some View {
-        ScrollView {
-            VStack(spacing: 2) {
-                ForEach(store.profiles) { profile in
-                    Button {
-                        showAccountMenu = false
-                        store.selected = profile.id
-                    } label: {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(profile.name).font(.system(size: 13, weight: .medium)).lineLimit(1).truncationMode(.middle)
-                                Text(profileSummary(profile)).font(.system(size: 11)).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            if store.selected == profile.id { Image(systemName: "checkmark").foregroundStyle(DeskAppearance.accent) }
-                        }.padding(.horizontal, 10).frame(maxWidth: .infinity).frame(height: 48).contentShape(Rectangle())
-                    }.buttonStyle(.plain).deskHover().help(profile.name)
+
+    private func compactProfileTitle(_ profile: Profile) -> String {
+        if let at = profile.name.firstIndex(of: "@"), at > profile.name.startIndex {
+            return String(profile.name[..<at])
+        }
+        return profile.name
+    }
+
+    @ViewBuilder
+    private func accountMenuRow(_ profile: Profile) -> some View {
+        let isSelected = store.selected == profile.id
+        let modelValid = store.modelCheckStates[profile.id] == .valid
+        let regionName = profileStoreCode(profile).map { StorefrontRegions.name(for: $0) }
+
+        Button {
+            showAccountMenu = false
+            store.selected = profile.id
+        } label: {
+            HStack(spacing: 8) {
+                profileAvatarBadge(profile, size: 26)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 4) {
+                        Text(compactProfileTitle(profile))
+                            .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                            .lineLimit(1).truncationMode(.tail)
+                        if modelValid {
+                            Text("模型")
+                                .font(.system(size: 9, weight: .medium))
+                                .foregroundStyle(DeskAppearance.accent)
+                                .padding(.horizontal, 4.5).padding(.vertical, 1)
+                                .background(DeskAppearance.accent.opacity(0.11), in: Capsule())
+                                .fixedSize()
+                        }
+                    }
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(profileSessionWarning(profile) ? Color.orange : (profileSessionUsable(profile) ? Color.green : Color.secondary.opacity(0.45)))
+                            .frame(width: 5, height: 5)
+                        Text([regionName, shortAccountStatus(profile)].compactMap { $0 }.joined(separator: " · "))
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 4)
+                if isSelected {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(DeskAppearance.accent)
                 }
             }
-        }.frame(width: 214, height: min(CGFloat(store.profiles.count) * 50, 250))
-            .padding(8).disabled(runner.busy || !store.storageReady)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(isSelected ? DeskAppearance.accent.opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .deskHover()
+        .help(profileSummary(profile))
+    }
+
+    var accountMenuContents: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("账户与会话").font(.system(size: 12, weight: .semibold))
+                Text("\(store.profiles.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    refreshSessions(showNotice: true)
+                } label: {
+                    Image(systemName: "arrow.clockwise").font(.system(size: 11)).frame(width: 20, height: 20)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .help("重新核对本地会话文件")
+            }
+            .padding(.horizontal, 4)
+
+            if store.profiles.count <= 4 {
+                VStack(spacing: 2) {
+                    ForEach(store.profiles) { profile in accountMenuRow(profile) }
+                }
+            } else {
+                ScrollView {
+                    VStack(spacing: 2) {
+                        ForEach(store.profiles) { profile in accountMenuRow(profile) }
+                    }
+                }.frame(maxHeight: 216)
+            }
+
+            Divider()
+
+            HStack(spacing: 6) {
+                if let account = store.selectedProfile, !canDownload && !sessionCheckPending && store.canUseSelected {
+                    Button(needsSelectedLogin ? "重登" : "登录") {
+                        showAccountMenu = false
+                        login(account)
+                    }
+                    .controlSize(.small)
+                }
+                Button {
+                    showAccountMenu = false
+                    newAppleID = ""; profileName = ""; showAddID = true
+                } label: {
+                    Label("添加…", systemImage: "plus")
+                }
+                .controlSize(.small)
+                Spacer(minLength: 4)
+                if page != .account {
+                    Button("管理") {
+                        showAccountMenu = false
+                        withAnimation(smooth) { page = .account }
+                    }
+                    .buttonStyle(.link)
+                    .font(.system(size: 11))
+                }
+            }
+        }
+        .padding(11)
+        .frame(width: 212)
+        .disabled(runner.busy || !store.storageReady)
     }
     var subtitle: String {
         switch page {
         case .account: "管理 Apple ID 与对应模型。"
         case .download: "查找应用，选择版本，保存到本机。"
         case .decrypt: "使用当前账户的模型处理 IPA。"
+        case .device: "同步 3u AirFair 设备授权，将加密 IPA 转换为 c1f2 永久签名并直装到 iOS 设备。"
         }
     }
+    private var multiAccountOverviewBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(store.profiles) { profile in
+                    let active = store.selected == profile.id
+                    let modelReady = store.modelCheckStates[profile.id] == .valid
+                    Button {
+                        withAnimation(smooth) { store.selected = profile.id }
+                    } label: {
+                        HStack(spacing: 7) {
+                            Circle()
+                                .fill(profileSessionWarning(profile) ? Color.orange : (profileSessionUsable(profile) ? Color.green : Color.secondary.opacity(0.45)))
+                                .frame(width: 6, height: 6)
+                            Text(profile.name)
+                                .font(.system(size: 12, weight: active ? .semibold : .medium))
+                                .lineLimit(1)
+                            if let code = profileStoreCode(profile) {
+                                Text(code)
+                                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(active ? DeskAppearance.accent : .secondary)
+                            }
+                            if modelReady {
+                                Image(systemName: "cube.fill")
+                                    .font(.system(size: 9.5))
+                                    .foregroundStyle(DeskAppearance.accent)
+                                    .help("模型已就绪")
+                            }
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 7)
+                        .background(active ? DeskAppearance.accent.opacity(0.13) : DeskAppearance.surface,
+                                    in: Capsule())
+                        .overlay(Capsule().strokeBorder(active ? DeskAppearance.accent.opacity(0.4) : Color.primary.opacity(0.05), lineWidth: 1))
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help(profileSummary(profile))
+                }
+                Button {
+                    newAppleID = ""; profileName = ""; showAddID = true
+                } label: {
+                    Label("添加 ID", systemImage: "plus")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(DeskAppearance.accent)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 7)
+                        .background(DeskAppearance.accent.opacity(0.07), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(runner.busy)
+            }
+        }
+        .disabled(runner.busy || !store.storageReady)
+    }
+
+    private func promptClearLogin(_ account: Profile) {
+        confirmationPrompt = DeskConfirmationPrompt(
+            symbol: "key.slash",
+            title: "清除“\(account.name)”的登录信息？",
+            subtitle: account.appleID ?? account.requestedAppleID,
+            message: "将移除此账户档案保存的登录凭据与本地 Cookie，再次下载前需要重新登录。",
+            highlights: ["此账户已导入或初始化的模型文件保留", "其他账户档案及已下载的 IPA 不受影响"],
+            confirmTitle: "清除登录信息",
+            destructive: true,
+            action: { clearLogin(account) }
+        )
+    }
+
+    private func promptDeleteModel(_ account: Profile) {
+        confirmationPrompt = DeskConfirmationPrompt(
+            symbol: "trash",
+            title: "删除“\(account.name)”的当前模型？",
+            subtitle: store.modelSelectors[account.id].flatMap { $0.isEmpty ? nil : "Selector · " + $0.sorted().joined(separator: ", ") },
+            message: "该账户档案内的所有已保存模型文件将移入系统废纸篓。",
+            highlights: ["账户档案、登录会话与其他账户的模型保留", "删除后需重新导入或初始化模型才能解密或转换 c1f2"],
+            confirmTitle: "移入废纸篓",
+            destructive: true,
+            action: { deleteModel(account) }
+        )
+    }
+
+    private func promptDeleteAccount(_ account: Profile) {
+        confirmationPrompt = DeskConfirmationPrompt(
+            symbol: "person.crop.circle.badge.minus",
+            title: "删除“\(account.name)”账户档案？",
+            subtitle: account.appleID ?? account.requestedAppleID,
+            message: "此操作将彻底移除该账户的所有本地资料，不移入废纸篓且无法撤销。",
+            highlights: ["彻底清除登录凭据、加密会话目录、模型目录与关联报告", "其他账户档案及磁盘上已导出的 IPA 文件保留"],
+            confirmTitle: "彻底删除档案",
+            destructive: true,
+            action: { deleteAccount(account) }
+        )
+    }
+
     var accountView: some View {
-        VStack(alignment: .leading, spacing: 20) {
+        VStack(alignment: .leading, spacing: 16) {
             if store.profiles.isEmpty {
                 DeskEmptyState(symbol: "person.crop.circle.badge.plus", title: "从一个 Apple ID 开始", message: "独立保存登录会话与模型，随时切换账户。")
                     .frame(height: 230)
                 Button("添加 Apple ID") { newAppleID = ""; profileName = ""; showAddID = true }
                     .buttonStyle(DeskPrimaryButtonStyle(compact: true)).frame(maxWidth: .infinity).disabled(runner.busy)
             } else {
+                if store.profiles.count >= 2 {
+                    multiAccountOverviewBar
+                }
                 HStack(spacing: 14) {
-                    Image(systemName: "person.crop.circle").font(.system(size: 34, weight: .ultraLight)).foregroundStyle(DeskAppearance.accent)
+                    profileAvatarBadge(store.selectedProfile, size: 38)
                     VStack(alignment: .leading, spacing: 5) {
                         Text(store.selectedProfile?.name ?? "账户").font(.system(size: 16, weight: .medium)).textSelection(.enabled)
                         if let profile = store.selectedProfile {
@@ -661,14 +950,25 @@ struct ContentView: View {
                     Menu {
                         Button("查看状态") { showLocalSessionStatus() }
                             .disabled(!store.canUseSelected)
+                        Button("更改显示名称…") {
+                            if let account = store.selectedProfile {
+                                renameDraft = account.name
+                                renamingProfile = account
+                            }
+                        }
+                        .disabled(!store.canUseSelected)
                         if let account = store.selectedProfile, !canDownload && !sessionCheckPending {
                             Button("继续登录") { login(account) }.disabled(!store.canUseSelected)
                         }
                         Divider()
-                        Button("清除此账户登录", role: .destructive) { accountToClear = store.selectedProfile; showClearConfirmation = accountToClear != nil }
-                            .disabled(!store.canUseSelected || store.selectedProfile?.loginCleared == true ||
-                                      (store.selectedProfile?.appleID == nil && !needsSelectedLogin))
-                        Button("删除此账户档案", role: .destructive) { accountToDelete = store.selectedProfile; showDeleteAccountConfirmation = accountToDelete != nil }
+                        Button("清除此账户登录…", role: .destructive) {
+                            if let account = store.selectedProfile { promptClearLogin(account) }
+                        }
+                        .disabled(!store.canUseSelected || store.selectedProfile?.loginCleared == true ||
+                                  (store.selectedProfile?.appleID == nil && !needsSelectedLogin))
+                        Button("删除此账户档案…", role: .destructive) {
+                            if let account = store.selectedProfile { promptDeleteAccount(account) }
+                        }
                     } label: { Image(systemName: "ellipsis").frame(width: 20, height: 20) }
                         .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("账户操作").accessibilityLabel("账户操作").disabled(runner.busy)
                 }.padding(20).deskCard()
@@ -676,7 +976,7 @@ struct ContentView: View {
                     Text("此档案删除未完成，请从账户菜单继续删除。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 14) {
                     HStack {
                         Label("账户模型", systemImage: "square.stack.3d.up")
                             .font(.system(size: 12, weight: .medium))
@@ -685,12 +985,37 @@ struct ContentView: View {
                             Button("打开模型目录") { if let url = store.profileURL { NSWorkspace.shared.open(url) } }
                             Button("重新校验模型") { store.refreshModel(force: true) }.disabled(runner.busy)
                             Divider()
-                            Button("删除当前模型", role: .destructive) { accountToDeleteModel = store.selectedProfile; showDeleteModelConfirmation = accountToDeleteModel != nil }
-                                .disabled(runner.busy || !store.canUseSelected)
+                            Button("删除当前模型…", role: .destructive) {
+                                if let account = store.selectedProfile { promptDeleteModel(account) }
+                            }
+                            .disabled(runner.busy || !store.canUseSelected)
                         } label: { Image(systemName: "ellipsis").frame(width: 20, height: 20) }
                             .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("模型操作")
                     }
                     modelStatus
+                    if store.modelReady, let id = store.selected,
+                       let selectors = store.modelSelectors[id], !selectors.isEmpty {
+                        HStack(spacing: 6) {
+                            Text("绑定许可").font(.system(size: 11)).foregroundStyle(.secondary)
+                            ForEach(selectors.sorted(), id: \.self) { selector in
+                                Button {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(selector, forType: .string)
+                                    showCompletion("已复制 Selector", detail: selector, duration: 2.5)
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Text(selector).font(.system(size: 10.5, design: .monospaced))
+                                        Image(systemName: "doc.on.doc").font(.system(size: 8.5))
+                                    }
+                                    .foregroundStyle(DeskAppearance.accent)
+                                    .padding(.horizontal, 8).padding(.vertical, 2.5)
+                                    .background(DeskAppearance.accent.opacity(0.09), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .help("点击复制 FairPlay Selector ID")
+                            }
+                        }
+                    }
                     HStack(spacing: 10) {
                         Button("导入模型…", action: importModel).controlSize(.small).disabled(runner.busy)
                         Spacer()
@@ -741,7 +1066,37 @@ struct ContentView: View {
             VStack(spacing: 0) {
                 pathRow("已安装应用", path: appPath, label: "选择应用", icon: "app") { chooseApp() }
                 Divider().padding(.horizontal, 12)
-                pathRow("匹配 IPA", path: setupIPA, label: "选择 IPA") { chooseIPA { selectSetupIPA($0) } }
+                HStack(spacing: 10) {
+                    Image(systemName: "doc.zipper").font(.system(size: 18, weight: .light)).foregroundStyle(DeskAppearance.accent).frame(width: 24)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("匹配 IPA").font(.system(size: 11, weight: .medium))
+                        Text(setupIPA.isEmpty ? "尚未选择" : URL(fileURLWithPath: setupIPA).lastPathComponent)
+                            .font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(setupIPA)
+                    }
+                    Spacer(minLength: 10)
+                    let candidates = verifiedDownloads.sorted { a, b in
+                        (a.accountID == store.selected ? 0 : 1) < (b.accountID == store.selected ? 0 : 1)
+                    }
+                    if !candidates.isEmpty {
+                        Menu("从已下载选择") {
+                            ForEach(candidates.prefix(15)) { item in
+                                Button("\(item.appName) (\(item.url.lastPathComponent))") {
+                                    Task { @MainActor in
+                                        let verified = await item.verifiedFile()
+                                        guard let stamp = verified.stamp else {
+                                            noticeText = "\(verified.issue ?? "暂时无法核对文件")，已停止操作。"
+                                            refreshIPAReferences()
+                                            return
+                                        }
+                                        selectSetupIPA(item.url, expected: stamp)
+                                    }
+                                }
+                            }
+                        }
+                        .controlSize(.small)
+                    }
+                    Button("选择 IPA") { chooseIPA(in: defaultDownloadFolder) { selectSetupIPA($0) } }.controlSize(.small)
+                }.padding(12)
             }.background(DeskAppearance.background, in: RoundedRectangle(cornerRadius: 10))
             HStack(spacing: 12) {
                 Text("需要管理员授权，已有模型会保留。")
@@ -752,13 +1107,13 @@ struct ContentView: View {
             }
         }
     }
-    private var ipaLibraryFiles: [URL] {
+    var ipaLibraryFiles: [URL] {
         let valid = downloadedIPAs.filter { $0.issue(in: references.facts) == nil }.map(\.url)
         return recentIPAOutputs + manuallyAddedIPAs.filter { references.facts[$0] != .missing } + valid
     }
     var decryptView: some View {
         let folder = defaultDownloadFolder.standardizedFileURL
-        return VStack(alignment: .leading, spacing: 18) {
+        return VStack(alignment: .leading, spacing: 11) {
             IPAFolderList(
                 folder: folder,
                 revision: ipaFolderRevision,
@@ -775,6 +1130,8 @@ struct ContentView: View {
                 canSwitchAccount: !runner.busy && store.storageReady,
                 switchAccount: { store.selected = $0 },
                 viewReport: showIPAReport,
+                sendToDevice: { file in openInDevicePermasign(file, expected: ipaStatuses[file]?.stamp ?? selectedIPAs.stamps[file]) },
+                trashSingle: trashSingleIPA,
                 changeFolder: { chooseDefaultDownloadFolder() },
                 browse: addIPAsFromPicker
             )
@@ -793,46 +1150,63 @@ struct ContentView: View {
                 }
             }
             if !inputIPAs.isEmpty {
-                HStack {
-                    Toggle("处理后直接保存到默认文件夹", isOn: $saveProcessedIPAsDirectly).toggleStyle(.checkbox).font(.system(size: 11))
-                        .help(defaultDownloadFolder.path).disabled(runner.busy)
-                    Spacer()
-                    Button("一键安装…") {
-                        if let file = inputIPAs.first, let stamp = selectedIPAs.stamps[file] {
-                            lanItem = LANItem(url: file, stamp: stamp)
-                        }
-                    }.controlSize(.small).disabled(inputIPAs.count != 1 || runner.busy)
-                    Button("查看解密报告") { if let file = inputIPAs.first { showIPAReport(file) } }.controlSize(.small)
-                        .disabled(inputIPAs.count != 1)
-                }
-                HStack {
-                    Text("当前模型").font(.system(size: 12)).foregroundStyle(.secondary)
-                    Spacer()
-                    modelStatus
-                }
-                HStack(spacing: 14) {
-                    Group {
-                        Button { processSelectedIPAs(verifyOnly: false) } label: {
-                            Label("解密并保存", systemImage: "lock.open")
-                        }.buttonStyle(DeskPrimaryButtonStyle()).controlSize(.large)
-                            .disabled(decryptableIPAs.isEmpty)
-                            .help("使用当前账户的模型解密")
-                        Button("仅验证") { processSelectedIPAs(verifyOnly: true) }
-                            .controlSize(.large).help("验证所选 IPA")
-                    }.disabled(runner.busy || inputIPAs.isEmpty || !store.modelReady || !store.canUseSelected)
-                    if inputIPAs.count > decryptableIPAs.count {
-                        let skipped = inputIPAs.count - decryptableIPAs.count
-                        Text("\(skipped) 份 IPA 无需解密").font(.caption).foregroundStyle(.secondary)
+                VStack(spacing: 8) {
+                    HStack(spacing: 10) {
+                        Toggle("处理后直接保存到默认文件夹", isOn: $saveProcessedIPAsDirectly)
+                            .toggleStyle(.checkbox).font(.system(size: 11))
+                            .help(defaultDownloadFolder.path).disabled(runner.busy)
+                        Text("·").foregroundStyle(.tertiary)
+                        modelStatus.lineLimit(1)
+                        Spacer(minLength: 8)
+                        Button("永久安装到设备…") {
+                            if let file = inputIPAs.first {
+                                openInDevicePermasign(file, expected: selectedIPAs.stamps[file])
+                            }
+                        }.controlSize(.small).disabled(inputIPAs.count != 1 || runner.busy)
+                        Button("一键安装…") {
+                            if let file = inputIPAs.first, let stamp = selectedIPAs.stamps[file] {
+                                lanItem = LANItem(url: file, stamp: stamp)
+                            }
+                        }.controlSize(.small).disabled(inputIPAs.count != 1 || runner.busy)
+                        Button("查看报告") { if let file = inputIPAs.first { showIPAReport(file) } }
+                            .controlSize(.small).disabled(inputIPAs.count != 1)
                     }
-                    Spacer()
-                    Button("移到废纸篓（\(inputIPAs.count)）…", role: .destructive, action: trashSelectedIPAs)
-                        .disabled(runner.busy || inputIPAs.isEmpty)
-                        .help("将选中的 IPA 移到废纸篓")
+                    HStack(spacing: 10) {
+                        Group {
+                            Button { processSelectedIPAs(verifyOnly: false) } label: {
+                                Label("解密并保存", systemImage: "lock.open")
+                            }.buttonStyle(DeskPrimaryButtonStyle(compact: false)).controlSize(.regular)
+                                .disabled(decryptableIPAs.isEmpty)
+                                .help("使用当前账户的模型解密")
+                            Button("仅验证") { processSelectedIPAs(verifyOnly: true) }
+                                .controlSize(.regular).help("验证所选 IPA")
+                        }.disabled(runner.busy || inputIPAs.isEmpty || !store.modelReady || !store.canUseSelected)
+                        Button {
+                            convertSelectedDecryptIPAsToC1F2()
+                        } label: {
+                            Label("转为 c1f2 永签", systemImage: "checkmark.seal")
+                        }
+                        .controlSize(.regular)
+                        .disabled(runner.busy || c1f2EligibleSelectedIPAs.isEmpty)
+                        .help("保留原始加密与 Apple 签名，重个性化为 3u c1f2 永久签名 IPA")
+                        if inputIPAs.count > decryptableIPAs.count {
+                            let skipped = inputIPAs.count - decryptableIPAs.count
+                            Text("\(skipped) 份无需解密").font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("移到废纸篓（\(inputIPAs.count)）…", role: .destructive, action: trashSelectedIPAs)
+                            .controlSize(.regular)
+                            .disabled(runner.busy || inputIPAs.isEmpty)
+                            .help("将选中的 IPA 移到废纸篓")
+                    }
                 }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .deskCard(cornerRadius: 12)
             }
         }
         .animation(smooth, value: inputIPAs.isEmpty)
-        .padding(.bottom, 24)
+        .padding(.bottom, 16)
         .frame(maxWidth: DeskAppearance.contentWidth, maxHeight: .infinity, alignment: .topLeading)
         .frame(maxWidth: .infinity)
         .task(id: store.profiles.map(\.id)) { store.refreshAllModels() }
@@ -852,6 +1226,9 @@ struct ContentView: View {
             for (id, entry) in setupSelections where removed.contains(entry.ipaPath) {
                 setupSelections[id]?.ipaPath = ""
                 setupSelections[id]?.stamp = nil
+            }
+            if let devURL = deviceSelection?.url.standardizedFileURL.path, removed.contains(devURL) {
+                deviceSelection = nil
             }
             for path in removed { ipaStatuses[URL(fileURLWithPath: path).standardizedFileURL] = nil }
             let remaining = downloadedIPAs.filter { !removed.contains($0.id) }
@@ -874,12 +1251,21 @@ struct ContentView: View {
         let setupFiles = setupSelections.values.compactMap { item in
             item.ipaPath.isEmpty ? nil : URL(fileURLWithPath: item.ipaPath)
         }
-        let paths = downloadedIPAs.map(\.url) + manuallyAddedIPAs + recentIPAOutputs + inputIPAs + setupFiles
+        let deviceFiles = deviceSelection.map { [$0.url] } ?? []
+        let paths = downloadedIPAs.map(\.url) + manuallyAddedIPAs + recentIPAOutputs + inputIPAs + setupFiles + deviceFiles
         let selection = selectedIPAs
         let setup = setupSelections
+        let pinnedDevice = deviceSelection
         let outputs = Set(recentIPAOutputs)
         references.refresh(Set(paths.map(\.standardizedFileURL)), periodic: periodic) { facts in
             if selection == selectedIPAs, selectedIPAs.discardChanged(facts) { selectionChangedNotice() }
+            if let pinnedDevice, deviceSelection == pinnedDevice {
+                let url = pinnedDevice.url.standardizedFileURL
+                if let fact = facts[url], !pinnedDevice.stamp.matchesIPA(fact.stamp) {
+                    deviceSelection = nil
+                    if page == .device { selectionChangedNotice() }
+                }
+            }
             for (id, item) in setup where !item.ipaPath.isEmpty {
                 guard setupSelections[id]?.ipaPath == item.ipaPath, setupSelections[id]?.stamp == item.stamp else { continue }
                 let url = URL(fileURLWithPath: item.ipaPath).standardizedFileURL
@@ -1005,6 +1391,21 @@ struct ContentView: View {
         pendingLogin = account
         showAddID = false; profileName = ""; newAppleID = ""
     }
+
+    private func submitProfileRename(_ account: Profile) {
+        let next = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !next.isEmpty else { return }
+        renamingProfile = nil
+        renameDraft = ""
+        do {
+            try store.rename(account.id, to: next)
+            if account.name != next {
+                showCompletion("显示名称已更新", detail: next, duration: 3)
+            }
+        } catch {
+            alertText = error.localizedDescription
+        }
+    }
     func login(_ account: Profile) {
         run("ipatool", ["auth", "login"], "正在登录“\(account.name)”", accountID: account.id)
     }
@@ -1074,7 +1475,9 @@ struct ContentView: View {
                     noteVerified(id)
                     if store.selected == id {
                         catalog.updateAccountCountry(store.selectedProfile?.storeFront, afterLogin: true)
-                        catalog.purchaseStatus = [:]
+                    }
+                    catalog.clearPurchaseStatus(for: id)
+                    if store.selected == id {
                         components.finish(success: true)
                         showCompletion("登录成功", detail: email)
                     }
@@ -1152,6 +1555,7 @@ struct ContentView: View {
                     DownloadedIPA.save(downloadedIPAs)
                     accountToLogin = nil
                     clearLoginAccount = nil
+                    catalog.clearPurchaseStatus(for: account.id)
                     accountsNeedingLogin.remove(account.id)
                     verifiedAccounts[account.id] = nil
                     setupSelections.removeValue(forKey: account.id)
@@ -1299,7 +1703,7 @@ struct ContentView: View {
                 if !ok && !runner.cancelled && runner.title != "账户身份校验未通过" {
                     let error = runner.output.lowercased()
                     if paid && error.contains("license is required") {
-                        catalog.purchaseStatus[id] = .unowned
+                        catalog.recordPurchaseStatus(.unowned, for: id, accountID: accountID)
                     } else if !paid && (error.contains("license is required") || error.contains("free app license rejected after sign-in refresh")) {
                         let accountRegion = DownloadCatalog.country(forStoreFront: store.profiles.first { $0.id == accountID }?.storeFront)
                         appStoreAcquisitionURL = URL(string: "https://apps.apple.com/\(accountRegion.lowercased())/app/id\(id)")
@@ -1330,7 +1734,7 @@ struct ContentView: View {
                         let actualVersion = DownloadedIPA.versionForFilename(metadata?.version, versionID: "") ?? suggestedVersion
                         let target = direct ? try DownloadedIPA.unusedTarget(named: DownloadedIPA.filename(for: appName, noUpdate: noUpdate, version: actualVersion), in: folder) : destination
                         if let saved = await saveCompletedIPA(stage.ipa, destination: target) {
-                            if paid { catalog.purchaseStatus[id] = .owned }
+                            if paid { catalog.recordPurchaseStatus(.owned, for: id, accountID: accountID) }
                             let entry = DownloadedIPA(url: saved, appName: appName, accountID: accountID, appID: id,
                                                       version: actualVersion, bundleID: metadata?.bundleID ?? app?.bundleID, stamp: try? Core.fileStamp(saved))
                             downloadedIPAs.removeAll { $0.id == entry.id }
@@ -1547,7 +1951,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 struct UnfairPlayDeskApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
     var body: some Scene {
-        Window("UnfairPlay", id: "main") { ContentView().tint(DeskAppearance.accent) }
+        Window("UnfairPlay", id: "main") { ContentView() }
             .windowStyle(.hiddenTitleBar).defaultSize(width: 1080, height: 760)
             .commands {
                 CommandGroup(replacing: .newItem) {}
@@ -1574,8 +1978,10 @@ struct UnfairPlayDeskApp: App {
                 return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             }
             _ = try check("lan-share", args: ["-h"], expected: 0)
+            _ = try check("ios-sync", args: ["-h"], expected: 0)
             let version = try check("ipatool", args: ["--version"], expected: 0)
             _ = try check("unfairplay", args: ["decrypt", "--help"], expected: 0)
+            _ = try check("unfairplay", args: ["convert-ipa-c1f2", "--help"], expected: 0)
             _ = try check("modelcheck", args: ["--help"], expected: 0)
             _ = try check("authorize", args: [], expected: 2)
             print("PASS: signed application resources, worker supervision, ipatool version \(version), decryption CLI, authorization argument rejection")

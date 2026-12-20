@@ -32,7 +32,7 @@ func newRootCommand() *cobra.Command {
 		SilenceErrors: true,
 		Version:       version,
 	}
-	root.AddCommand(newSetupCommand(), newCollectCommand(), newRecoverCommand(), newDecryptCommand(), newConvertIPAMacOSCommand(), newVerifyCommand(), newDoctorCommand(), newProfileCommand(), newIPAStatusCommand())
+	root.AddCommand(newSetupCommand(), newCollectCommand(), newRecoverCommand(), newDecryptCommand(), newConvertIPAMacOSCommand(), newConvertIPAC1F2Command(), newVerifyCommand(), newDoctorCommand(), newProfileCommand(), newIPAStatusCommand())
 	return root
 }
 
@@ -418,6 +418,64 @@ func newConvertIPAMacOSCommand() *cobra.Command {
 	flags.StringVar(&options.Output, "output", "", "Converted encrypted IPA path")
 	flags.StringVar(&options.Model, "model", "", "Private version-2 enrollment model or directory (defaults to saved models)")
 	flags.StringVar(&options.Credential, "credential", "", "Private 16-byte account credential instead of a model")
+	flags.BoolVar(&options.Force, "force", false, "Replace existing output")
+	_ = command.MarkFlagRequired("input")
+	return command
+}
+
+type convertIPAC1F2Options struct {
+	Input, Output, Credential, Model string
+	KeepITunesMetadata, Force        bool
+}
+
+func newConvertIPAC1F2Command() *cobra.Command {
+	var options convertIPAC1F2Options
+	command := &cobra.Command{
+		Use:   "convert-ipa-c1f2",
+		Short: "Re-personalize an encrypted IPA to the 3u AirFair c1f2 keybag profile",
+		RunE: func(_ *cobra.Command, _ []string) error {
+			if !strings.EqualFold(filepath.Ext(options.Input), ".ipa") {
+				return errors.New("input must be an IPA")
+			}
+			if options.Credential != "" && options.Model != "" {
+				return errors.New("pass either --credential or --model, not both")
+			}
+			if options.Credential == "" && options.Model != "" {
+				modelPath, err := selectedModelPath(options.Model)
+				if err != nil {
+					return err
+				}
+				options.Model = modelPath
+			} else if options.Credential == "" {
+				if modelPath, err := selectedModelPath(""); err == nil {
+					options.Model = modelPath
+				}
+			}
+			stem := strings.TrimSuffix(options.Input, filepath.Ext(options.Input))
+			if options.Output == "" {
+				options.Output = stem + ".c1f2.ipa"
+			}
+			result, err := fairplay.PrepareC1F2IPA(fairplay.C1F2PrepareOptions{
+				InputPath:          options.Input,
+				OutputPath:         options.Output,
+				CredentialPath:     options.Credential,
+				ModelPath:          options.Model,
+				KeepITunesMetadata: options.KeepITunesMetadata,
+				Force:              options.Force,
+				Progress:           printOperationProgress,
+			})
+			if err != nil {
+				return err
+			}
+			return printJSON(result)
+		},
+	}
+	flags := command.Flags()
+	flags.StringVar(&options.Input, "input", "", "Personalized encrypted IPA")
+	flags.StringVar(&options.Output, "output", "", "Re-personalized c1f2 IPA path")
+	flags.StringVar(&options.Model, "model", "", "Private enrollment model file or directory")
+	flags.StringVar(&options.Credential, "credential", "", "Private 16-byte source account credential instead of a model")
+	flags.BoolVar(&options.KeepITunesMetadata, "keep-itunes-metadata", false, "Retain root iTunesMetadata.plist instead of stripping account metadata")
 	flags.BoolVar(&options.Force, "force", false, "Replace existing output")
 	_ = command.MarkFlagRequired("input")
 	return command

@@ -188,7 +188,7 @@ extension ContentView {
                     Toggle("直接保存", isOn: $saveIPAsDirectly).disabled(runner.busy)
                         .help("下载时直接保存到默认文件夹，同名文件追加序号")
                     Toggle("不再更新", isOn: $preventAppStoreUpdates)
-                        .disabled(runner.busy || catalog.purchaseStatus[id] == .unowned)
+                        .disabled(runner.busy || catalog.purchaseStatus(for: id, accountID: store.selected) == .unowned)
                         .help("保存时移除 IPA 的 App Store 更新识别元数据")
                     Divider().frame(height: 12)
                     if saveIPAsDirectly || job != nil {
@@ -200,6 +200,35 @@ extension ContentView {
                 }.toggleStyle(.checkbox).controlSize(.small)
                 if let warning = catalog.metadataError {
                     Text(warning).font(.system(size: 11)).foregroundStyle(.orange).lineLimit(2).help(warning)
+                }
+                if job == nil,
+                   let account = store.selectedProfile,
+                   let accountCountry = StorefrontRegions.country(forStoreFront: account.storeFront),
+                   accountCountry != catalog.country {
+                    let browseName = StorefrontRegions.name(for: catalog.country)
+                    let accountRegionName = StorefrontRegions.name(for: accountCountry)
+                    let matchingAccount = store.profiles.first {
+                        $0.id != account.id && $0.deletionPending != true && $0.appleID != nil && $0.loginCleared != true
+                            && StorefrontRegions.country(forStoreFront: $0.storeFront) == catalog.country
+                    }
+                    HStack(spacing: 8) {
+                        Label("当前浏览\(browseName)商店，所选账户为\(accountRegionName)", systemImage: "globe")
+                            .foregroundStyle(.orange)
+                            .lineLimit(1)
+                        if let matchingAccount {
+                            Button("切换到“\(matchingAccount.name)”") {
+                                store.selected = matchingAccount.id
+                            }
+                            .buttonStyle(.link)
+                            .disabled(runner.busy)
+                        }
+                        Button("切回\(accountRegionName)商店") {
+                            catalog.selectCountry(accountCountry)
+                        }
+                        .buttonStyle(.link)
+                        .disabled(runner.busy)
+                    }
+                    .font(.system(size: 11))
                 }
             }
             Spacer(minLength: 0)
@@ -219,10 +248,10 @@ extension ContentView {
                 .disabled(runner.busy || !store.canUseSelected)
         } else if !canDownload {
             Button("前往账户") { page = .account }.buttonStyle(DeskPrimaryButtonStyle())
-        } else if let price = app?.priceText, catalog.purchaseStatus[id] == .unowned {
+        } else if let price = app?.priceText, catalog.purchaseStatus(for: id, accountID: store.selected) == .unowned {
             Button {
                 if let url = URL(string: "https://apps.apple.com/\(catalog.country.lowercased())/app/id\(id)") {
-                    if NSWorkspace.shared.open(url) { purchasePageAppID = id }
+                    if NSWorkspace.shared.open(url) { purchasePageTarget = (store.selected, id) }
                 }
             } label: {
                 Label("在 App Store 查看 · \(price)", systemImage: "arrow.up.right")

@@ -56,6 +56,47 @@ enum LANNetwork {
     }
 }
 
+struct LANReply: Decodable {
+    let link: String?
+    let expires: TimeInterval?
+    let failure: String?
+    let stage: Int?
+    let clients: [String: Int]?
+    let overflow: Bool?
+
+    static func latest(in log: String) -> LANReply? {
+        for line in log.split(whereSeparator: \.isNewline).reversed() {
+            if let value = try? JSONDecoder().decode(Self.self, from: Data(line.utf8)) { return value }
+        }
+        return nil
+    }
+
+    var message: String {
+        if let failure { return failure }
+        if overflow == true { return "连接地址超过 32 个，无法统计全部传输。请在手机上确认。" }
+        if let clients, clients.count > 1 {
+            let sent = clients.values.filter { $0 == 4 }.count
+            let requested = clients.values.filter { $0 == 3 }.count
+            let waiting = clients.count - sent - requested
+            return "已完整发送 \(sent)/\(clients.count) · 已请求 \(requested) · 等待请求 \(waiting)"
+        }
+        switch stage {
+        case 2: return "安装页已打开，等待 iPhone 请求 IPA"
+        case 3: return "已收到 IPA 请求，请保持窗口开启"
+        case 4: return "Mac 已发送完整 IPA，请在 iPhone 确认安装结果"
+        default: return "等待扫码 · 链接有效期 15 分钟"
+        }
+    }
+
+    var clientDetails: String {
+        guard let clients else { return "" }
+        return clients.keys.sorted().map { address in
+            let text = clients[address] == 4 ? "已完整发送" : clients[address] == 3 ? "已请求" : "等待请求"
+            return "\(address)  \(text)"
+        }.joined(separator: "\n")
+    }
+}
+
 struct LANShareSheet: View {
     let item: LANItem
     @Environment(\.dismiss) private var dismiss
@@ -66,26 +107,7 @@ struct LANShareSheet: View {
     @ViewState private var copied = false
     @ViewState private var stopping = false
     @ViewState private var request: UUID?
-    private struct Reply: Decodable {
-        let link: String?
-        let expires: TimeInterval?
-        let failure: String?
-        let stage: Int?
-    }
-    private var reply: Reply? {
-        server.log.split(whereSeparator: \.isNewline).reversed().compactMap {
-            try? JSONDecoder().decode(Reply.self, from: Data($0.utf8))
-        }.first
-    }
-
-    private var stageMessage: String {
-        switch reply?.stage {
-        case 2: return "安装页已打开，等待 iPhone 请求 IPA"
-        case 3: return "已收到 IPA 请求，请保持窗口开启"
-        case 4: return "Mac 已发送完整 IPA，请在 iPhone 确认安装结果"
-        default: return "等待扫码 · 链接有效期 15 分钟"
-        }
-    }
+    private var reply: LANReply? { LANReply.latest(in: server.log) }
 
     var body: some View {
         VStack(spacing: 16) {
@@ -93,7 +115,9 @@ struct LANShareSheet: View {
                             message: item.url.lastPathComponent, subtitle: ByteCountFormatter.string(fromByteCount: item.stamp.size, countStyle: .file))
                 .lineLimit(2).truncationMode(.middle)
             if server.busy || request != nil {
-                if server.busy, let link = reply?.link, let expires = reply?.expires {
+                if server.busy, let failure = reply?.failure {
+                    Text(failure).foregroundStyle(.secondary)
+                } else if server.busy, let reply, let link = reply.link, let expires = reply.expires {
                     if let image = LANNetwork.qr(link) {
                         Image(decorative: image, scale: 1).interpolation(.none).resizable()
                             .frame(width: 186, height: 186).padding(22)
@@ -111,7 +135,14 @@ struct LANShareSheet: View {
                         Text("· 剩余")
                         Text(Date(timeIntervalSince1970: expires), style: .timer).monospacedDigit().fixedSize()
                     }.font(.caption).foregroundStyle(.secondary)
-                    Text(stageMessage).font(.callout.weight(.medium)).foregroundStyle(DeskAppearance.accent)
+                    Text(reply.message).font(.callout.weight(.medium)).foregroundStyle(DeskAppearance.accent)
+                        .help(reply.clientDetails)
+                    if (reply.clients?.count ?? 0) > 1 {
+                        ScrollView {
+                            Text(reply.clientDetails).font(.caption.monospacedDigit())
+                                .frame(maxWidth: .infinity, alignment: .center)
+                        }.frame(height: 48)
+                    }
                     Text("关闭或到期会中断传输。请保持 Mac 唤醒。")
                         .font(.caption).foregroundStyle(.secondary)
                     HStack {

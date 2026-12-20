@@ -128,6 +128,16 @@ final class Store: ObservableObject {
         profiles[index].storeFront = nil
         do { try save() } catch { profiles[index] = previous; throw error }
     }
+    func rename(_ id: UUID, to rawName: String) throws {
+        guard let index = profiles.firstIndex(where: { $0.id == id }) else { throw DeskError("账户档案不存在。") }
+        guard profiles[index].deletionPending != true else { throw DeskError("此档案删除未完成，暂不可修改名称。") }
+        let nextName = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !nextName.isEmpty else { throw DeskError("显示名称不能为空。") }
+        let previous = profiles[index]
+        guard previous.name != nextName else { return }
+        profiles[index].name = nextName
+        do { try save() } catch { profiles[index] = previous; throw error }
+    }
     func markDeleting(_ id: UUID) throws {
         guard let index = profiles.firstIndex(where: { $0.id == id }) else { return }
         let previous = profiles[index]

@@ -36,7 +36,7 @@ func (d *delivery) complete(client string, t *transfer, size int64) bool {
 		d.received = map[string][]span{}
 	}
 	previous := d.received[client]
-	if len(previous) == 0 && len(d.received) >= 32 {
+	if len(previous) == 0 && len(d.received) >= maxClients {
 		return false
 	}
 	merged := make([]span, 0, len(previous)+1)

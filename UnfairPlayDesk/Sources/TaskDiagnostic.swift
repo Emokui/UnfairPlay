@@ -667,7 +667,11 @@ struct TaskDiagnostic {
             (#"(?i)(password|passphrase|passwordtoken|token|authorization|cookie|verificationcode|dsid|appleid|apple_id)(?:\\\"|\"|')?\s*[=:]\s*(?:\\\"(?:\\\\\\\"|\\\\|\\[^\"\\]|[^\"\\])*\\\"|\"(?:\\.|[^\"\\])*\"|'[^']*'|[^\s,;\"'\\}]+)"#, "$1=[已隐藏]"),
             // Stop before the error suffix, even when the filename contains spaces.
             (#"(?i)(?:file://)?(?:/Users|~|/Volumes|/private|/var|/tmp)/[^\r\n\"'<>]*?(?=:[ \t]|：|\\?["'<>]|[\r\n]|$)"#, "[本地路径]"),
-            (#"(?<![0-9])\+?[0-9]{10,15}(?![0-9])"#, "[编号]")
+            // Redact modern 25-char (8-16 hex) and classic 40-char hex iOS device UDIDs (avoiding 64-char SHA-256 digests).
+            (#"(?<![0-9A-Fa-f])[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}(?![0-9A-Fa-f])"#, "[设备标识]"),
+            (#"(?<![0-9A-Fa-f\-])[0-9A-Fa-f]{40}(?![0-9A-Fa-f\-])"#, "[设备标识]"),
+            // Do not match digit runs embedded inside hexadecimal digests such as 64-char SHA-256 hashes.
+            (#"(?<![0-9A-Fa-f])\+?[0-9]{10,15}(?![0-9A-Fa-f])"#, "[编号]")
         ]
         for (pattern, replacement) in replacements {
             result = result.replacingOccurrences(of: pattern, with: replacement, options: .regularExpression)

@@ -6,6 +6,7 @@ build/
 *.ipa
 /UnfairPlay-*.zip
 /UnfairPlay-*-SHA256SUMS.txt
+/UnfairPlay-*-*报告.md
 /Tools/
 *.capture/
 *.recovery/

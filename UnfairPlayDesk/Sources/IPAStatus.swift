@@ -15,6 +15,7 @@ enum IPAEncryptionStatus: String, Decodable, CaseIterable {
 }
 
 struct IPAMetadata: Decodable {
+    static let c1f2SelectorID = "e3cfae50:00000002"
     var path: String
     let status: IPAEncryptionStatus
     let name: String?
@@ -25,6 +26,9 @@ struct IPAMetadata: Decodable {
     var icon: Data?
     let selectorIDs: [String]?
     let selectorScanComplete: Bool?
+    var isC1F2Personalized: Bool {
+        status != .clear && selectorScanComplete == true && Set(selectorIDs ?? []) == [Self.c1f2SelectorID]
+    }
     enum CodingKeys: String, CodingKey {
         case path, status, name, version, build, bytes, icon
         case bundleID = "bundle_id", selectorIDs = "selector_ids", selectorScanComplete = "selector_scan_complete"
@@ -42,6 +46,11 @@ struct IPAStatusEntry {
         metadata.path = url.path
         return Self(stamp: stamp, metadata: metadata, icon: icon)
     }
+
+    func matchesPinned(_ expected: Core.FileStamp?) -> Bool {
+        guard let expected else { return false }
+        return stamp.matchesIPA(expected)
+    }
 }
 
 struct IPAModelHint {
@@ -54,6 +63,9 @@ struct IPAModelHint {
         let required = Set(metadata.selectorIDs ?? [])
         guard metadata.selectorScanComplete == true, !required.isEmpty else {
             return Self(text: "许可信息未确认")
+        }
+        if metadata.isC1F2Personalized {
+            return Self(text: "3u 永久签名 (c1f2)")
         }
         let active = profiles.filter { $0.deletionPending != true }
         let candidates = active.filter { states[$0.id] == .valid && required.isSubset(of: selectors[$0.id] ?? []) }

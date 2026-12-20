@@ -11,6 +11,7 @@ desk_swift_preflight
 APP="${1:-$DESK_APP}"
 desk_verify_app "$APP"
 ./test-desktop.sh "$APP"
+zsh Tests/ReleaseRegression.sh
 TOOL="$APP/Contents/Resources/Tools/unfairplay"
 ROOT_SHA="$(shasum -a 256 "$APP/Contents/Resources/Tools/root-helper" | cut -d ' ' -f 1)"
 TOOL_SHA="$(shasum -a 256 "$TOOL" | cut -d ' ' -f 1)"
@@ -22,6 +23,12 @@ GO_TOOL="${DESK_GO_BINARY:-$PWD/build/go-runtime/go/bin/go}"
 if [[ ! -x "$GO_TOOL" ]]; then GO_TOOL="$(command -v go)"; fi
 (
  cd LANInstaller
+ export GOCACHE="$PROJECT_DIR/build/go-cache" GOMODCACHE="$PROJECT_DIR/build/go-mod"
+ "$GO_TOOL" vet ./...
+ "$GO_TOOL" test -count=1 -race ./...
+)
+(
+ cd DeviceSync
  export GOCACHE="$PROJECT_DIR/build/go-cache" GOMODCACHE="$PROJECT_DIR/build/go-mod"
  "$GO_TOOL" vet ./...
  "$GO_TOOL" test -count=1 -race ./...
@@ -42,7 +49,7 @@ if [[ ! -x "$GO_TOOL" ]]; then GO_TOOL="$(command -v go)"; fi
 )
 (
  cd Vendor/unfairplay
- CLANG_MODULE_CACHE_PATH="$PROJECT_DIR/build/clang-cache" GOCACHE="$PROJECT_DIR/build/go-cache" GOMODCACHE="$PROJECT_DIR/build/go-mod" "$GO_TOOL" test -count=1 -run 'TestIPAEncryptionStatus|TestIPAMetadataBytes|TestWriteMultiSINFArchive|TestInspectIPAFile|TestModelOnlyValidation|TestModelSelectorMetadataOutput' ./internal/fairplay ./cmd/modelcheck
+ CLANG_MODULE_CACHE_PATH="$PROJECT_DIR/build/clang-cache" GOCACHE="$PROJECT_DIR/build/go-cache" GOMODCACHE="$PROJECT_DIR/build/go-mod" "$GO_TOOL" test -count=1 -run 'TestIPAEncryptionStatus|TestIPAMetadataBytes|TestWriteMultiSINFArchive|TestInspectIPAFile|TestModelOnlyValidation|TestModelSelectorMetadataOutput|TestRepersonalizeC1F2|TestPrepareC1F2IPA' ./internal/fairplay ./cmd/modelcheck
 )
-xcrun swiftc "${DESK_SWIFT[@]}" -D DESK_TESTING Sources/StorefrontRegions.swift Sources/DownloadCatalog.swift Sources/Core.swift Sources/Jobs.swift Sources/TaskDiagnostic.swift Sources/DownloadedIPA.swift Sources/IPAStatus.swift Sources/IPAFolderScan.swift Sources/IPAReportData.swift Sources/UpdateChecker.swift Sources/SessionKeyChannel.swift Sources/Runner.swift Sources/AccountStore.swift Tests/RunnerTests.swift -o build/RunnerTests -framework AppKit -framework Security
+xcrun swiftc "${DESK_SWIFT[@]}" -D DESK_TESTING Sources/StorefrontRegions.swift Sources/DownloadCatalog.swift Sources/Core.swift Sources/Jobs.swift Sources/TaskDiagnostic.swift Sources/DownloadedIPA.swift Sources/IPAStatus.swift Sources/IPAFolderScan.swift Sources/IPAReportData.swift Sources/UpdateChecker.swift Sources/SessionKeyChannel.swift Sources/Runner.swift Sources/AccountStore.swift Sources/DeviceSyncModel.swift Tests/RunnerTests.swift -o build/RunnerTests -framework AppKit -framework Security
 DESK_WORKER="$APP/Contents/Resources/Tools/worker" DESK_MODELCHECK="$APP/Contents/Resources/Tools/modelcheck" DESK_IPATOOL="$APP/Contents/Resources/Tools/ipatool" ./build/RunnerTests

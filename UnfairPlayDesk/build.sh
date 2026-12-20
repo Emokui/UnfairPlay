@@ -54,9 +54,12 @@ fi
 GO_TOOL="${DESK_GO_BINARY:-$PWD/build/go-runtime/go/bin/go}"
 if [[ ! -x "$GO_TOOL" ]]; then GO_TOOL="$(command -v go)"; fi
 LAN="$APP/Contents/Resources/Tools/lan-share"
+IOSSYNC="$APP/Contents/Resources/Tools/ios-sync"
 PROJECT_DIR="$PWD"
 (cd LANInstaller && CGO_ENABLED=0 GOCACHE="$PROJECT_DIR/build/go-cache" GOMODCACHE="$PROJECT_DIR/build/go-mod" "$GO_TOOL" build -mod=readonly -trimpath -buildvcs=false -o "$LAN" .)
 codesign --force --sign "$SIGNING_IDENTITY" --identifier local.unfairplay.lan-share "$LAN"
+(cd DeviceSync && CGO_ENABLED=0 GOCACHE="$PROJECT_DIR/build/go-cache" GOMODCACHE="$PROJECT_DIR/build/go-mod" "$GO_TOOL" build -mod=readonly -trimpath -buildvcs=false -o "$IOSSYNC" .)
+codesign --force --sign "$SIGNING_IDENTITY" --identifier local.unfairplay.ios-sync "$IOSSYNC"
 xcrun swiftc "${DESK_SWIFT[@]}" -O Sources/*.swift -o "$APP/Contents/MacOS/UnfairPlayDesk" -framework SwiftUI -framework AppKit -framework Security
 mkdir -p "$APP/Contents/Resources/Licenses"
 cp Licenses/* "$APP/Contents/Resources/Licenses/"

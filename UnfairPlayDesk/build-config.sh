@@ -39,3 +39,17 @@ desk_verify_app() {
   fi
   print "已核对 $bundle  $DESK_VERSION ($DESK_BUILD)"
 }
+
+# Write the manifest beside a verified image, with a portable relative filename.
+desk_image_checksum() (
+  set -eu
+  local image="${1:A}" sums
+  [[ -f "$image" && -s "$image" ]] || { print -u2 "镜像缺失或为空：$image"; return 1; }
+  cd -- "${image:h}"
+  sums="$(mktemp "./.${image:t:r}-SHA256SUMS.XXXXXX")"
+  trap 'rm -f "$sums"' EXIT
+  shasum -a 256 -- "${image:t}" > "$sums"
+  shasum -a 256 -c "$sums"
+  chmod 644 "$sums"
+  mv -f "$sums" "${image:t:r}-SHA256SUMS.txt"
+)

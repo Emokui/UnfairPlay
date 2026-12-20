@@ -141,7 +141,7 @@ extension ContentView {
             .help("查看已下载 IPA").accessibilityLabel("已下载 IPA")
             .popover(isPresented: $showDownloads, arrowEdge: .bottom) { downloadsPopover }
     }
-    private var verifiedDownloads: [DownloadedIPA] {
+    var verifiedDownloads: [DownloadedIPA] {
         downloadedIPAs.filter { $0.issue(in: references.facts) == nil }
     }
 
@@ -222,6 +222,13 @@ extension ContentView {
             }.buttonStyle(.plain).disabled(issue != nil).help(entry.url.path)
                 .contextMenu {
                     Button("去解密") { openDownloaded(entry) }.disabled(issue != nil || runner.busy)
+                    Button("永久签名 / 安装到设备…") {
+                        withVerifiedFile(entry) { url, stamp in
+                            guard !runner.busy else { return }
+                            showDownloads = false
+                            openInDevicePermasign(url, expected: stamp)
+                        }
+                    }.disabled(issue != nil || runner.busy)
                     Button("用于初始化模型") {
                         withVerifiedFile(entry) { url, stamp in
                             guard !runner.busy, store.canUseSelected else { return }
@@ -275,22 +282,27 @@ extension ContentView {
 
     private func confirmReplacement(_ entry: DownloadedIPA, stamp: Core.FileStamp) {
         showDownloads = false
-        let alert = NSAlert()
-        alert.messageText = "将当前文件作为新记录？"
-        alert.informativeText = "\(entry.url.path)\n\n原记录的应用名、版本和账户关联将移除。磁盘文件不会更改。"
-        alert.addButton(withTitle: "取消")
-        alert.addButton(withTitle: "确认文件")
-        guard alert.runModal() == .alertSecondButtonReturn else { return }
-        let replacement = DownloadedIPA(url: entry.url, appName: entry.url.lastPathComponent, stamp: stamp)
-        Task { @MainActor in
-            guard await replacement.check() == nil, !runner.busy,
-                  let index = downloadedIPAs.firstIndex(where: { $0.id == entry.id && $0.stamp == entry.stamp }) else {
-                noticeText = "文件或记录发生变化，请重新核对。"; refreshIPAReferences(); return
+        confirmationPrompt = DeskConfirmationPrompt(
+            symbol: "doc.badge.gearshape",
+            title: "将当前位置的文件作为新记录？",
+            subtitle: entry.url.lastPathComponent,
+            message: "原记录绑定的应用名称、版本号和下载账户关联将被清除，磁盘上的文件本身不会被修改。",
+            highlights: [entry.url.path],
+            confirmTitle: "确认当前文件",
+            destructive: false,
+            action: {
+                let replacement = DownloadedIPA(url: entry.url, appName: entry.url.lastPathComponent, stamp: stamp)
+                Task { @MainActor in
+                    guard await replacement.check() == nil, !runner.busy,
+                          let index = downloadedIPAs.firstIndex(where: { $0.id == entry.id && $0.stamp == entry.stamp }) else {
+                        noticeText = "文件或记录发生变化，请重新核对。"; refreshIPAReferences(); return
+                    }
+                    downloadedIPAs[index] = replacement
+                    DownloadedIPA.save(downloadedIPAs)
+                    refreshIPAReferences()
+                }
             }
-            downloadedIPAs[index] = replacement
-            DownloadedIPA.save(downloadedIPAs)
-            refreshIPAReferences()
-        }
+        )
     }
 
     private func withVerifiedFile(_ entry: DownloadedIPA, action: @escaping (URL, Core.FileStamp) -> Void) {
@@ -322,14 +334,21 @@ extension ContentView {
     private func clearDownloadHistory() {
         guard !runner.busy else { return }
         showDownloads = false
-        let alert = NSAlert()
-        alert.messageText = "清除 \(downloadedIPAs.count) 条下载记录？"
-        alert.informativeText = "所有 IPA 文件都会保留在原位置。"
-        alert.addButton(withTitle: "取消")
-        alert.addButton(withTitle: "仅清除记录")
-        guard alert.runModal() == .alertSecondButtonReturn else { return }
-        downloadedIPAs = []
-        DownloadedIPA.save([])
+        let count = downloadedIPAs.count
+        confirmationPrompt = DeskConfirmationPrompt(
+            symbol: "clock.arrow.circlepath",
+            title: "清除 \(count) 条下载记录？",
+            subtitle: nil,
+            message: "仅清空右上角「已下载 IPA」列表中的历史记录，磁盘上的所有 IPA 文件均保留在原位置。",
+            highlights: [],
+            confirmTitle: "仅清除记录",
+            destructive: true,
+            action: {
+                downloadedIPAs = []
+                downloadHistoryFilter = ""
+                DownloadedIPA.save([])
+            }
+        )
     }
 
     private func confirmTrashDownloads(only item: DownloadedIPA? = nil) {
@@ -343,35 +362,17 @@ extension ContentView {
         })
         guard !entries.isEmpty else { return }
         showDownloads = false
-
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = "将这 \(entries.count) 个 IPA 文件移到废纸篓？"
-        if let entry = entries.first, entries.count == 1 {
-            alert.informativeText = entry.url.path
-        } else {
-            let folders = Set(entries.map { $0.url.deletingLastPathComponent().path }).sorted()
-            let locations = folders.prefix(3).joined(separator: "\n")
-            let additional = folders.count > 3 ? "\n另有 \(folders.count - 3) 个文件夹。" : ""
-            alert.informativeText = "将移走列表中的 \(entries.count) 个 IPA 文件，来源：\n\n\(locations)\(additional)"
-        }
-        if item == nil && entries.count < downloadedIPAs.count {
-            alert.informativeText += "\n已跳过 \(downloadedIPAs.count - entries.count) 条未核对记录。"
-        }
-        alert.addButton(withTitle: "取消")
-        alert.addButton(withTitle: "移到废纸篓")
-        guard alert.runModal() == .alertSecondButtonReturn else { return }
-
-        Task { @MainActor in
-            guard !runner.busy else { return }
-            let outcome = await runner.trashFiles(entries.map(\.url), expected: expected)
-            switch outcome {
-            case .success(let (removed, failures)):
-                completeIPATrash(removed: removed, failures: failures)
-            case .failure(let error):
-                alertText = error.localizedDescription
-            }
-        }
+        let skipped = (item == nil && entries.count < downloadedIPAs.count) ? (downloadedIPAs.count - entries.count) : 0
+        let fallbacks = Dictionary(uniqueKeysWithValues: entries.map { entry in
+            (entry.url.standardizedFileURL, (name: entry.appName, version: entry.version))
+        })
+        trashRequest = makeTrashRequest(
+            files: entries.map(\.url),
+            expected: expected,
+            requiredSelection: nil,
+            skippedCount: skipped,
+            fallbackNames: fallbacks
+        )
     }
     private var catalogResults: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -387,9 +388,17 @@ extension ContentView {
                             Button { openCatalogApp(String(app.id)) } label: {
                                 HStack(spacing: 16) {
                                     catalogIcon(app, size: 42)
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        Text(app.name).font(.system(size: 12, weight: .medium)).lineLimit(1)
-                                        Text(app.artist ?? app.bundleID).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                    VStack(alignment: .leading, spacing: 5) {
+                                        Text(app.name).font(.system(size: 12.5, weight: .medium)).lineLimit(1)
+                                        let subParts = [
+                                            app.artist.flatMap { $0.isEmpty ? nil : $0 },
+                                            app.bundleID.isEmpty || app.bundleID == app.artist ? nil : app.bundleID
+                                        ].compactMap { $0 }
+                                        Text(subParts.joined(separator: " · "))
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
                                     }
                                     Spacer(minLength: 12)
                                     VStack(alignment: .trailing, spacing: 4) {
@@ -404,6 +413,16 @@ extension ContentView {
                             }.buttonStyle(.plain)
                                 .background(searchFocus == .results && resultFocusID == app.id ? DeskAppearance.accent.opacity(0.12) : .clear)
                                 .deskHover().id(app.id)
+                                .contextMenu {
+                                    Button("复制 Bundle ID (\(app.bundleID))") {
+                                        NSPasteboard.general.clearContents()
+                                        NSPasteboard.general.setString(app.bundleID, forType: .string)
+                                    }
+                                    Button("复制 App ID (\(String(app.id)))") {
+                                        NSPasteboard.general.clearContents()
+                                        NSPasteboard.general.setString(String(app.id), forType: .string)
+                                    }
+                                }
                             if app.id != catalog.apps.last?.id { Divider().padding(.leading, 82).padding(.trailing, 18) }
                         }
                     }.scrollTargetLayout().deskCard()
@@ -457,7 +476,7 @@ extension ContentView {
                 if let price = app?.priceText {
                     VStack(alignment: .trailing, spacing: 4) {
                         Text(price).font(.system(size: 13, weight: .medium)).monospacedDigit()
-                        if let status = catalog.purchaseStatus[id] {
+                        if let status = catalog.purchaseStatus(for: id, accountID: store.selected) {
                             Text(status.text).font(.caption).foregroundStyle(.secondary)
                         }
                     }
@@ -476,9 +495,9 @@ extension ContentView {
                 await catalog.lookUpAppName(id)
             }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                if purchasePageAppID == id {
-                    purchasePageAppID = nil
-                    catalog.purchaseStatus[id] = nil
+                if let pending = purchasePageTarget, pending.appID == id {
+                    purchasePageTarget = nil
+                    catalog.recordPurchaseStatus(nil, for: id, accountID: pending.accountID)
                 }
             }
     }

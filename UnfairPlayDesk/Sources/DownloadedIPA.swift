@@ -164,12 +164,10 @@ struct DownloadedIPA: Codable, Identifiable {
     var stamp: Core.FileStamp?
     var id: String { url.standardizedFileURL.path }
 
-    // macOS can attach extended attributes after save. That advances ctime
-    // without modifying the file. Destructive actions require separate checks.
+    // Only ignore ctime drift when both content generations are available.
+    // In particular, never promote a changed legacy record to a fresh stamp.
     func matchesDownload(_ current: Core.FileStamp) -> Bool {
-        guard let stamp else { return false }
-        if stamp.generation != nil, current.generation != nil { return stamp.matchesIPA(current) }
-        return stamp.matchesRegularFile(current)
+        stamp?.matchesIPA(current) == true
     }
 
     private func validate(_ fact: IPAFileFact) -> (stamp: Core.FileStamp?, issue: String?) {

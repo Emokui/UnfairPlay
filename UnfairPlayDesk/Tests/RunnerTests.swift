@@ -69,6 +69,14 @@ import Security
         precondition(hint([], state: .valid)?.text == "模型关联待确认")
         precondition(hint([], state: .invalid)?.text == "尚未找到匹配模型")
         precondition(hint(["00000001:00000002"], state: .valid)?.text == "当前档案模型匹配")
+        let c1f2Metadata = try JSONDecoder().decode(IPAMetadata.self, from: Data(#"{"path":"/tmp/c1f2.ipa","status":"encrypted","selector_ids":["e3cfae50:00000002"],"selector_scan_complete":true}"#.utf8))
+        precondition(c1f2Metadata.isC1F2Personalized && !metadata.isC1F2Personalized)
+        precondition(IPAModelHint.resolve(c1f2Metadata, profiles: [hintProfile], selected: hintProfile.id,
+                                          selectors: [:], states: [:])?.text == "3u 永久签名 (c1f2)")
+        precondition(C1F2Naming.suggestedFilename(for: URL(fileURLWithPath: "/tmp/LocalDevVPN_1.3.0.ipa")) == "LocalDevVPN_1.3.0.c1f2.ipa")
+        precondition(C1F2Naming.suggestedFilename(for: URL(fileURLWithPath: "/tmp/LocalDevVPN_1.3.0.c1f2.ipa")) == "LocalDevVPN_1.3.0.c1f2.ipa")
+        let deviceList = try JSONDecoder().decode(DeviceListResponse.self, from: Data(#"{"success":true,"devices":[{"udid":"00008150-0011223344556677","name":"iPhone","product_type":"iPhone18,2","product_version":"26.0","connection":"USB","paired":true,"airfair_synced":true}]}"#.utf8))
+        precondition(deviceList.success && deviceList.devices?.first?.airfairSynced == true && deviceList.devices?.first?.systemSummary == "iPhone18,2 · iOS 26.0 · USB")
         let incompleteMetadata = try JSONDecoder().decode(IPAMetadata.self, from: Data(#"{"path":"/tmp/synthetic.ipa","status":"encrypted","selector_ids":["00000001:00000002"],"selector_scan_complete":false}"#.utf8))
         precondition(IPAModelHint.resolve(incompleteMetadata, profiles: [hintProfile], selected: hintProfile.id,
                                          selectors: [:], states: [hintProfile.id: .invalid])?.text == "许可信息未确认")
@@ -770,6 +778,10 @@ import Security
         let remoteHint = Core.errorHint(imageError + "192.0.2.1:443: connect: connection refused")
         precondition(!remoteHint.contains("管理员授权") && !remoteHint.contains("/etc/hosts"))
         precondition(Core.errorHint("authorization cancelled", privileged: true).contains("管理员授权"))
+        precondition(Core.errorHint("无法连接到系统 usbmuxd 服务").contains("USB"))
+        precondition(Core.errorHint("设备尚未与这台 Mac 建立信任配对").contains("信任"))
+        precondition(Core.errorHint("3u AirFair 服务拒绝授权请求").contains("a2-s.3u.com"))
+        precondition(Core.errorHint("does not have a matching key in the FairPlay keybag").contains("c1f2"))
         precondition(Core.email(in: "{\"success\":true,\"email\":\"A@Example.com\"}") == "a@example.com")
         print("PASS: abandoned staging recovery, account email parsing and actionable Chinese error hints")
 
@@ -1049,6 +1061,107 @@ import Security
         await checkerInstance.check(manual: true)
         precondition(checkerInstance.message == "检查更新失败，请检查网络后重试。")
         print("PASS: UpdateChecker preserves HTTP 404/429/5xx semantics and clears stale available version on draft/prerelease/404")
+
+        // iOS UDID redaction (25-char dashed and 40-char classic hex) without corrupting 64-char SHA-256 or FairPlay selectors
+        let sha256Sample = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        // Real build-manifest digest containing an 11-digit decimal run ("12812436567") flanked by hex letters
+        let digitRunSHA256 = "670f0d0bcf225f454aee12812436567da052e333789abec6fd05905cbbc402b7"
+        let leadingDigitSHA256 = "123456789012abcdef00112233445566778899aabbccddeeff00112233445566"
+        let trailingDigitSHA256 = "abcdef00112233445566778899aabbccddeeff00112233445566123456789012"
+        let modernUDID = "00008110-000E0C142683801E"
+        let digitTailUDID = "00008110-0012345678901234"
+        let classicUDID = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+        let selectorSample = "e3cfae50:00000002"
+        let sampleText = "设备 \(modernUDID) / \(digitTailUDID) 或旧设备 \(classicUDID) phone=+8613812345678 order=98765432109 selector=\(selectorSample) sha1=\(sha256Sample) sha2=\(digitRunSHA256) sha3=\(leadingDigitSHA256) sha4=\(trailingDigitSHA256)"
+        let udidRedacted = TaskDiagnostic.safeDetail(sampleText)
+        var shaDiag = TaskDiagnostic(title: "摘要保留测试", tool: "ios-sync")
+        shaDiag.finish("失败", exitStatus: 1)
+        let shaReport = shaDiag.report(detail: sampleText, output: sampleText, secrets: [])
+        for output in [udidRedacted, shaReport] {
+            precondition(!output.contains(modernUDID) && !output.contains(digitTailUDID) && !output.contains(classicUDID), "UDID leaked: \(output)")
+            precondition(!output.contains("13812345678") && !output.contains("98765432109"), "Phone/number leaked: \(output)")
+            precondition(output.contains("[设备标识]") && output.contains("phone=[编号]") && output.contains("order=[编号]") && output.contains(selectorSample))
+            precondition(output.contains(sha256Sample) && output.contains(digitRunSHA256) && output.contains(leadingDigitSHA256) && output.contains(trailingDigitSHA256), "SHA-256 corrupted: \(output)")
+        }
+
+        // AccountStore.rename & C1F2Naming & ConnectedIOSDevice decoding tests
+        let renameRoot = root.appendingPathComponent("account-rename-test")
+        let renameStore = Store(root: renameRoot)
+        let renamedProfile = renameStore.add("初始档案", requestedAppleID: "user@example.com")!
+        try renameStore.rename(renamedProfile.id, to: "  德国主力号  ")
+        precondition(renameStore.selectedProfile?.name == "德国主力号")
+        do {
+            try renameStore.rename(renamedProfile.id, to: "   ")
+            preconditionFailure("expected empty display name rejection")
+        } catch {}
+        let persistedProfiles = try JSONDecoder().decode([Profile].self, from: Data(contentsOf: renameRoot.appendingPathComponent("profiles.json")))
+        precondition(persistedProfiles.first(where: { $0.id == renamedProfile.id })?.name == "德国主力号")
+        try renameStore.markDeleting(renamedProfile.id)
+        do {
+            try renameStore.rename(renamedProfile.id, to: "不可改名")
+            preconditionFailure("expected deletionPending rename rejection")
+        } catch {}
+
+        precondition(C1F2Naming.suggestedFilename(for: URL(fileURLWithPath: "/tmp/Demo.ipa")) == "Demo.c1f2.ipa")
+        precondition(C1F2Naming.suggestedFilename(for: URL(fileURLWithPath: "/tmp/Demo.c1f2.ipa")) == "Demo.c1f2.ipa")
+        let namingDir = root.appendingPathComponent("c1f2-naming")
+        try fm.createDirectory(at: namingDir, withIntermediateDirectories: true)
+        let firstC1F2Target = try C1F2Naming.unusedTarget(for: URL(fileURLWithPath: "/tmp/Demo.c1f2.ipa"), in: namingDir)
+        precondition(firstC1F2Target.url.lastPathComponent == "Demo.c1f2.ipa")
+        try Data("occupied".utf8).write(to: firstC1F2Target.url)
+        let secondC1F2Target = try C1F2Naming.unusedTarget(for: URL(fileURLWithPath: "/tmp/Demo.ipa"), in: namingDir)
+        precondition(secondC1F2Target.url.lastPathComponent == "Demo-2.c1f2.ipa")
+
+        let clearMeta = try JSONDecoder().decode(IPAMetadata.self, from: Data(#"{"path":"/tmp/a.ipa","status":"clear","selector_ids":["e3cfae50:00000002"],"selector_scan_complete":true}"#.utf8))
+        let c1f2Meta = try JSONDecoder().decode(IPAMetadata.self, from: Data(#"{"path":"/tmp/b.ipa","status":"encrypted","selector_ids":["e3cfae50:00000002"],"selector_scan_complete":true}"#.utf8))
+        precondition(!clearMeta.isC1F2Personalized && c1f2Meta.isC1F2Personalized)
+
+        // DeviceSelectionTracker: never auto-switch to device B when selected device A disconnects
+        let devA = ConnectedIOSDevice(udid: "00008110-000000000000000A", name: "iPhone A", productType: "iPhone14,5", productVersion: "18.7", buildVersion: nil, connection: "USB", paired: true, airfairSynced: false, airfairStatus: "unsynced", statusHint: nil)
+        let devB = ConnectedIOSDevice(udid: "00008110-000000000000000B", name: "iPhone B", productType: "iPhone15,2", productVersion: "18.7", buildVersion: nil, connection: "USB", paired: true, airfairSynced: true, airfairStatus: "synced", statusHint: nil)
+        var tracker = DeviceSelectionTracker()
+        tracker.applyRefresh([devA, devB])
+        precondition(tracker.activeDevice(in: [devA, devB])?.udid == devA.udid)
+        tracker.select(devA.udid, in: [devA, devB])
+        // Device A disconnects while Device B stays connected
+        tracker.applyRefresh([devB])
+        precondition(tracker.activeDevice(in: [devB]) == nil && tracker.disconnectedDeviceName == "iPhone A")
+        // Even after going empty and seeing B again, B must NOT be auto-selected
+        tracker.applyRefresh([])
+        tracker.applyRefresh([devB])
+        precondition(tracker.activeDevice(in: [devB]) == nil)
+        // Reconnecting A restores A; explicit selection of B selects B
+        tracker.applyRefresh([devA, devB])
+        precondition(tracker.activeDevice(in: [devA, devB])?.udid == devA.udid && tracker.disconnectedDeviceName == nil)
+        tracker.applyRefresh([devB])
+        precondition(tracker.activeDevice(in: [devB]) == nil)
+        tracker.select(devB.udid, in: [devB])
+        precondition(tracker.activeDevice(in: [devB])?.udid == devB.udid && tracker.disconnectedDeviceName == nil)
+
+        // DeviceAirFairState: local Mac history never overrides device-reported unsynced state
+        precondition(devA.resolvedAirFairState(locallyRecorded: false) == .unsynced)
+        precondition(devA.resolvedAirFairState(locallyRecorded: true) == .unsyncedPreviouslySynced)
+        precondition(!devA.resolvedAirFairState(locallyRecorded: true).isConfirmedSynced)
+        precondition(devB.resolvedAirFairState(locallyRecorded: false) == .syncedOnDevice)
+        var unknownDev = devA
+        unknownDev.airfairStatus = "unknown"
+        precondition(unknownDev.resolvedAirFairState(locallyRecorded: true) == .unknown(previouslySynced: true))
+        precondition(!unknownDev.resolvedAirFairState(locallyRecorded: true).isConfirmedSynced)
+
+        // Worker SIGTERM cancellation allows child process signal trap cleanup before exit 130
+        let sigCleanupMarker = root.appendingPathComponent("worker-sigterm-cleaned.txt")
+        let sigRunner = Runner(verify: {})
+        var sigResult: Bool?
+        sigRunner.launch(
+            URL(fileURLWithPath: "/bin/zsh"),
+            ["-c", "trap 'printf cleaned > \"\(sigCleanupMarker.path)\"; exit 130' TERM INT; echo ready; while :; do sleep 0.1; done"],
+            title: "测试取消清理"
+        ) { sigResult = $0 }
+        await waitUntil { sigRunner.output.contains("ready") }
+        sigRunner.stop()
+        await waitUntil { sigResult != nil }
+        precondition(sigResult == false && (try? String(contentsOf: sigCleanupMarker, encoding: .utf8)) == "cleaned")
+        print("PASS: UDID/SHA-256 redaction, AccountStore.rename, DeviceSelectionTracker no-autoswitch, AirFair state distinction, and worker SIGTERM cleanup")
 
         await waitUntil { Runner.active.isEmpty }
         print("ALL REGRESSION TESTS PASSED")

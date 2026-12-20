@@ -36,8 +36,11 @@ func TestPartialTransferIsolation(t *testing.T) {
 		{"127.0.0.1", "bytes=4-5", sentFile},
 	} {
 		w := serveRange(s, req.client, req.block)
-		if w.Code != 206 || s.events.Stage != req.stage {
-			t.Fatalf("reply %d %d stage %d", i, w.Code, s.events.Stage)
+		if w.Code != 206 || s.events.Clients[req.client] != req.stage {
+			t.Fatalf("reply %d %d stages %v", i, w.Code, s.events.Clients)
+		}
+		if s.events.Stage != requestedFile {
+			t.Fatal("one partial client must keep the overall session incomplete")
 		}
 	}
 }
@@ -116,5 +119,66 @@ func TestExpiredLinkAndShortWrite(t *testing.T) {
 	tr := &transfer{status: 200, count: 10, failed: true, send: true}
 	if s.delivery.complete("a", tr, 10) {
 		t.Fatal("write failed but reported success")
+	}
+}
+
+func TestSecondClientAfterCompletion(t *testing.T) {
+	s := fixture(t)
+	s.events = &session{Stage: waiting}
+	a, b := "127.0.0.1", "127.0.0.2"
+	serveRange(s, a, "")
+	if s.events.Stage != sentFile {
+		t.Fatal("first client incomplete")
+	}
+	r := httptest.NewRequest("GET", "http://"+s.host+s.prefix, nil)
+	r.RemoteAddr = b + ":1234"
+	s.ServeHTTP(httptest.NewRecorder(), r)
+	if s.events.Stage != openedPage || s.events.Clients[a] != sentFile || s.events.Clients[b] != openedPage {
+		t.Fatal(s.events.Clients)
+	}
+	serveRange(s, b, "bytes=0-1")
+	serveRange(s, a, "")
+	if s.events.Stage != requestedFile || s.events.Clients[b] != requestedFile {
+		t.Fatal(s.events.Clients)
+	}
+	serveRange(s, b, "bytes=2-9")
+	if s.events.Stage != sentFile || s.events.Clients[b] != sentFile {
+		t.Fatal(s.events.Clients)
+	}
+}
+
+func TestClientLimitNeverClaimsAllSent(t *testing.T) {
+	s := &session{}
+	for i := 1; i <= maxClients+1; i++ {
+		s.advance(fmt.Sprintf("127.0.0.%d", i), sentFile)
+	}
+	if !s.Overflow || len(s.Clients) != maxClients || s.Stage == sentFile {
+		t.Fatal("untracked clients reported complete")
+	}
+}
+
+func TestInvalidationIsTerminal(t *testing.T) {
+	s := fixture(t)
+	s.events = &session{Link: "local test", Stage: waiting}
+	serveRange(s, "127.0.0.1", "")
+	name := s.file.Name()
+	if err := os.Rename(name, name+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if w := serveRange(s, "127.0.0.1", ""); w.Code != 410 {
+		t.Fatal(w.Code)
+	}
+	if err := os.Rename(name+".old", name); err != nil {
+		t.Fatal(err)
+	}
+	s.events.advance("127.0.0.2", sentFile)
+	if s.events.Failure == "" || s.events.Link != "" || s.events.Stage != 0 || len(s.events.Clients) != 0 {
+		t.Fatal("stale QR event")
+	}
+	if w := serveRange(s, "127.0.0.1", ""); w.Code != 410 {
+		t.Fatal(w.Code)
+	}
+	if _, err := s.ReadAt(make([]byte, 1), 0); err == nil {
+		t.Fatal("read after revocation")
 	}
 }

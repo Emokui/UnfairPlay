@@ -5,8 +5,8 @@
 <key>CFBundleDisplayName</key><string>UnfairPlay</string>
 <key>NSLocalNetworkUsageDescription</key><string>生成安装二维码后，允许同一局域网内的 iPhone 获取所选 IPA 以完成安装。</string>
 <key>CFBundleIdentifier</key><string>local.unfairplay.desk</string>
-<key>CFBundleVersion</key><string>69</string>
-<key>CFBundleShortVersionString</key><string>1.6.3</string>
+<key>CFBundleVersion</key><string>70</string>
+<key>CFBundleShortVersionString</key><string>1.6.4</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundleExecutable</key><string>UnfairPlayDesk</string>
 <key>CFBundlePackageType</key><string>APPL</string>

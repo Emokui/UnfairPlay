@@ -42,7 +42,23 @@ func (w *fileWatch) clean() bool {
 	return !w.changed
 }
 
+func (s *share) revoke() {
+	s.events.invalidate()
+	s.invalid.Store(true)
+}
+
 func (s *share) validFile() bool {
+	if s.invalid.Load() {
+		return false
+	}
+	if !s.unchanged() {
+		s.revoke()
+		return false
+	}
+	return !s.invalid.Load()
+}
+
+func (s *share) unchanged() bool {
 	current, err := os.Lstat(s.file.Name())
 	opened, e := s.file.Stat()
 	if err != nil || e != nil || stamp(current) != stamp(s.info) || stamp(opened) != stamp(s.info) {
@@ -60,7 +76,10 @@ func (s *share) expired() bool {
 
 // Guard long transfers too, without sharing the seek offset of concurrent requests.
 func (s *share) ReadAt(p []byte, offset int64) (int, error) {
-	if s.expired() || (s.watch != nil && !s.watch.clean()) || (s.watch == nil && !s.validFile()) {
+	if s.watch != nil && !s.watch.clean() {
+		s.revoke()
+	}
+	if s.expired() || s.invalid.Load() || (s.watch == nil && !s.validFile()) {
 		return 0, errors.New("安装文件已变化或链接已到期")
 	}
 	return s.file.ReadAt(p, offset)

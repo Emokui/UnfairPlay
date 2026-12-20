@@ -110,10 +110,56 @@ enum Core {
         let url: URL
         let original: FileStamp?
         init(_ url: URL) throws { self.url = url; original = try Core.fileStamp(url) }
-        func commit(_ temporary: URL, protecting input: URL? = nil) throws {
-            guard try Core.fileStamp(url) == original else { throw DeskError("保存位置的文件在任务期间发生变化，请重新选择输出位置。") }
-            try Core.commit(temporary, to: url, protecting: input, exclusive: original == nil)
+        func commit(_ temporary: URL, protecting input: URL? = nil, exclusive: Bool = false) throws {
+            do {
+                try publish(temporary, protecting: input, exclusive: exclusive)
+            } catch let error as POSIXError where error.code == .EXDEV {
+                try copyAcrossVolumes(temporary, protecting: input, exclusive: exclusive)
+            }
         }
+
+        // Keep the original confirmation across the entire copy. A second
+        // OutputTarget created afterwards would silently accept a replacement.
+        func copyAcrossVolumes(_ temporary: URL, protecting input: URL? = nil, exclusive: Bool = false,
+                               copy: (URL, URL) throws -> Void = FileManager.default.copyItem(at:to:)) throws {
+            let local = url.deletingLastPathComponent().appendingPathComponent(".unfairplay-save-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: local) }
+            try copy(temporary, local)
+            try publish(local, protecting: input, exclusive: exclusive)
+            try? FileManager.default.removeItem(at: temporary)
+        }
+
+        private func publish(_ source: URL, protecting input: URL?, exclusive: Bool) throws {
+            if let input, Core.sameFile(input, url) { throw DeskError("输出位置与原始 IPA 实际上是同一个文件，已停止保存。") }
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: source.path)
+            guard try Core.fileStamp(url) == original else { throw DeskError("保存位置的文件在任务期间发生变化，请重新选择输出位置。") }
+            let result = source.path.withCString { from in url.path.withCString { to in
+                exclusive || original == nil ? renamex_np(from, to, UInt32(RENAME_EXCL)) : Darwin.rename(from, to)
+            } }
+            if result != 0 { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        }
+    }
+
+    enum SaveDestinationPlan {
+        case directory(URL)
+        case singleTarget(OutputTarget)
+
+        static func captureSingleSave(_ url: URL, protecting input: URL) throws -> Self {
+            if Core.sameFile(input, url) {
+                throw DeskError("输出位置与原始 IPA 实际上是同一个文件。")
+            }
+            return .singleTarget(try OutputTarget(url))
+        }
+    }
+
+    static func verifiedSingleTrashStamp(for file: URL, displayed: FileStamp?) -> FileStamp? {
+        guard let displayed else { return nil }
+        let canonical = file.standardizedFileURL
+        guard let actual = IPAFileFact.read(canonical).stamp,
+              displayed.matchesIPA(actual) else {
+            return nil
+        }
+        return actual
     }
     static func modelStamp(_ directory: URL) throws -> [String: FileStamp] {
         var result: [String: FileStamp] = [:]
@@ -170,18 +216,7 @@ enum Core {
         return inodeA == inodeB && deviceA == deviceB
     }
     static func commit(_ temporary: URL, to target: URL, protecting input: URL? = nil, exclusive: Bool = false) throws {
-        if let input, sameFile(input, target) { throw DeskError("输出位置与原始 IPA 实际上是同一个文件，已停止保存。") }
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temporary.path)
-        // rename preserves the private metadata of the new file, including when replacing a 0644 file.
-        let result = temporary.path.withCString { source in target.path.withCString { destination in exclusive ? renamex_np(source, destination, UInt32(RENAME_EXCL)) : Darwin.rename(source, destination) } }
-        if result != 0 {
-            guard errno == EXDEV else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-            let local = target.deletingLastPathComponent().appendingPathComponent(".unfairplay-save-\(UUID().uuidString)")
-            defer { try? FileManager.default.removeItem(at: local) }
-            try FileManager.default.copyItem(at: temporary, to: local)
-            try commit(local, to: target, protecting: input, exclusive: exclusive)
-            try? FileManager.default.removeItem(at: temporary)
-        }
+        try OutputTarget(target).commit(temporary, protecting: input, exclusive: exclusive)
     }
     static func modelFiles(_ url: URL, requirePrivatePermissions: Bool = true) throws -> [URL] {
         guard FileManager.default.fileExists(atPath: url.path) else { throw DeskError("当前档案尚未初始化模型，请先初始化或导入模型。") }
@@ -428,6 +463,11 @@ enum Core {
         if value.contains("keychain passphrase") { return "需要解锁此账户的加密凭据库。请按提示输入解锁口令，它与 Apple ID 密码不同。" }
         if value.contains("authcode") || value.contains("2fa") || value.contains("verification") { return "需要验证 Apple 账户，请按提示输入验证码；若操作已结束，请重新登录。" }
         if value.contains("permission denied") || value.contains("operation not permitted") { return "文件或授权状态不可读取。请检查文件所有者、私有权限，以及系统授权是否完成。" }
+        if value.contains("usbmuxd") || value.contains("未检测到已连接的 iphone") { return "未检测到可用的 iOS 设备连接，请通过 USB 数据线连接设备并解锁屏幕。" }
+        if value.contains("信任配对") || value.contains("invalidhostid") || value.contains("userdeniedpairing") || value.contains("pairingdialog") { return "设备尚未完成信任配对，请解锁 iPhone / iPad，重新插拔数据线并轻点“信任此电脑”。" }
+        if value.contains("锁屏保护") || value.contains("passwordprotected") { return "iOS 设备处于锁屏状态，请先解锁屏幕后再同步或安装。" }
+        if value.contains("3u airfair") { return "连接 3u AirFair 授权服务未完成，请检查网络连接（需可访问 a1-s.3u.com / a2-s.3u.com）并确认设备已解锁。" }
+        if value.contains("fairplay keybag") || value.contains("matching key") { return "设备 FairPlay Keybag 缺少对应密钥，请先将加密 IPA 转为 c1f2 永久签名并执行 3u AirFair 授权同步。" }
         if value.contains("selector") || value.contains("enrollment") && value.contains("match") { return "IPA 与所选模型的账户授权状态不匹配，请选择对应账户的模型和 IPA。" }
         if value.contains("model") { return "模型缺失、无效或与 IPA 不匹配，请查看模型状态并重新校验、导入或初始化。" }
         // Login progress can mention Keychain authorization even when it succeeded.

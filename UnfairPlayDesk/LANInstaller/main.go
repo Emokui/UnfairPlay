@@ -17,11 +17,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
 
 type share struct {
+	invalid      atomic.Bool
 	watch        *fileWatch
 	delivery     delivery
 	file         *os.File
@@ -112,16 +114,34 @@ func run() error {
 	}
 	server := &http.Server{Handler: s, WriteTimeout: 15 * time.Minute, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, IdleTimeout: 20 * time.Second, MaxHeaderBytes: 16384, ErrorLog: log.New(io.Discard, "", 0)}
 	const ttl = 15 * time.Minute
-	timer := time.AfterFunc(ttl, func() { server.Close() })
-	defer timer.Stop()
 	s.events = &session{Link: "http://" + s.host + s.prefix, Expires: time.Now().Add(ttl).Unix()}
-	if err = s.events.advance(waiting); err != nil {
+	if err = s.events.advance("", waiting); err != nil {
 		return err
 	}
-	if err = server.Serve(listener); err != http.ErrServerClosed {
-		return errors.New("网络服务已中断，请重新开启。")
+	return s.serve(server, listener)
+}
+
+// Revoke an idle QR code even when no further requests arrive. Comparing
+// wall time on each tick also catches deadlines passed while the Mac slept.
+func (s *share) serve(server *http.Server, listener net.Listener) error {
+	done := make(chan error, 1)
+	go func() { done <- server.Serve(listener) }()
+	poll := time.NewTicker(250 * time.Millisecond)
+	defer poll.Stop()
+	defer server.Close()
+	for {
+		select {
+		case err := <-done:
+			if err != http.ErrServerClosed {
+				return errors.New("网络服务已中断，请重新开启。")
+			}
+			return nil
+		case <-poll.C:
+			if s.expired() || !s.validFile() {
+				return nil
+			}
+		}
 	}
-	return nil
 }
 
 func (s *share) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -157,21 +177,22 @@ func (s *share) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if landing {
 		h.Set("Content-Type", "text/html; charset=utf-8")
 		if r.Method == http.MethodGet {
-			s.events.advance(openedPage)
+			s.events.advance(client, openedPage)
 		}
 		fmt.Fprintf(w, page, html.EscapeString(s.app.Title), html.EscapeString(s.app.Version),
 			float64(s.info.Size())/(1<<20), url.QueryEscape(s.publicManifest(client)))
 		return
 	}
 	h.Set("Content-Type", "application/octet-stream")
-	counter := &transfer{ResponseWriter: w, events: s.events, send: r.Method == http.MethodGet}
+	counter := &transfer{ResponseWriter: w, client: client, events: s.events, send: r.Method == http.MethodGet}
 	http.ServeContent(counter, r, "install.ipa", s.info.ModTime(), io.NewSectionReader(s, 0, s.info.Size()))
 	if s.delivery.complete(client, counter, s.info.Size()) && s.validFile() && !s.expired() {
-		s.events.advance(sentFile)
+		s.events.advance(client, sentFile)
 	}
 }
 
 type transfer struct {
+	client string
 	failed bool
 	http.ResponseWriter
 	events *session
@@ -183,7 +204,7 @@ type transfer struct {
 func (t *transfer) WriteHeader(status int) {
 	t.status = status
 	if t.send && (status == 200 || status == 206) {
-		t.events.advance(requestedFile)
+		t.events.advance(t.client, requestedFile)
 	}
 	t.ResponseWriter.WriteHeader(status)
 }

@@ -90,18 +90,36 @@ typealias ViewState<Value> = SwiftUI.State<Value>
         let stages = try service.log.split(whereSeparator: \.isNewline).map { try JSONDecoder().decode(Reply.self, from: Data($0.utf8)).stage }
         precondition(stages == [1, 2, 3, 4])
         print("PASS  Waiting, page, request and full transfer events")
-        let handle = try FileHandle(forWritingTo: path)
-        try handle.write(contentsOf: Data("ZZ".utf8))
-        try handle.close()
-        let stale = await item.verifiedFingerprint()
-        precondition(stale == nil)
-        let (_, changed) = try await client.data(from: asset)
-        precondition((changed as? HTTPURLResponse)?.statusCode == 410)
-        print("PASS  Modified IPA invalidated on desktop and over LAN")
+        let final = LANReply.latest(in: service.log)
+        precondition(final?.clients == [address: 4] && final?.failure == nil)
+        let mixed = LANReply.latest(in: #"{"clients":{"10.0.0.1":4,"10.0.0.2":3,"10.0.0.3":2},"stage":2}"#)!
+        precondition(mixed.message.contains("1/3") && mixed.message.contains("等待请求 1"))
+        precondition(mixed.clientDetails.contains("10.0.0.2  已请求"))
+        print("PASS  Mixed client status and address details")
+        let overflow = LANReply.latest(in: #"{"stage":4,"overflow":true}"#)!
+        precondition(overflow.message.contains("无法统计"))
         service.stop()
         for _ in 0..<100 where service.busy { try await Task.sleep(nanoseconds: 50_000_000) }
         precondition(!service.busy)
         do { _ = try await client.data(from: reply.link); fatalError("Service is still active") }
         catch is URLError { print("PASS  Stop invalidates URL") }
+
+        service.launch(worker.deletingLastPathComponent().appendingPathComponent("lan-share"),
+                       ["-ip", address, "-file", path.path, "-stamp", checked], title: "Test idle invalidation")
+        for _ in 0..<100 where service.busy && service.log.isEmpty { try await Task.sleep(for: .milliseconds(50)) }
+        guard let link = LANReply.latest(in: service.log)?.link, let url = URL(string: link), service.busy else {
+            throw DeskError("Unable to start second session")
+        }
+        let handle = try FileHandle(forWritingTo: path)
+        try handle.write(contentsOf: Data("ZZ".utf8))
+        try handle.close()
+        let stale = await item.verifiedFingerprint()
+        precondition(stale == nil)
+        // No HTTP requests here. The Mac must withdraw its own idle QR code.
+        for _ in 0..<100 where service.busy { try await Task.sleep(for: .milliseconds(50)) }
+        let terminal = LANReply.latest(in: service.log)
+        precondition(!service.busy && terminal?.failure != nil && terminal?.link == nil)
+        do { _ = try await client.data(from: url); fatalError("Revoked URL is still active") }
+        catch is URLError { print("PASS  Offline QR revoked without a subsequent request, server closed") }
     }
 }

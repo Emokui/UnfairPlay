@@ -143,6 +143,25 @@ import Darwin
         try await downloadMetadataRegression(root: root)
         try await batchTrashRegression(root: root)
         try await postSaveRegression(root: root)
+        try await legacyRewriteRegression(root: root)
+        try copyConflictRegression(root: root)
+        try offlineCleanupRegression(root: root)
+        if let volume = ProcessInfo.processInfo.environment["DESK_TEST_VOLUME"] {
+            let mount = URL(fileURLWithPath: volume, isDirectory: true)
+            let target = mount.appendingPathComponent("desk-\(UUID().uuidString).ipa")
+            defer { try? FileManager.default.removeItem(at: target) }
+            let source = root.appendingPathComponent("other-volume.ipa")
+            let bytes = Data("saved from a different volume".utf8)
+            precondition(try! Core.fileStamp(root)!.device != Core.fileStamp(mount)!.device)
+            for _ in 0..<2 {
+                try bytes.write(to: source)
+                try Core.OutputTarget(target).commit(source)
+                precondition(try! Data(contentsOf: target) == bytes)
+                precondition(try! Core.fileStamp(target)!.mode & 0o777 == 0o600)
+                precondition(!FileManager.default.fileExists(atPath: source.path))
+            }
+            print("PASS  Real EXDEV fallback for new and existing destinations")
+        }
     }
 
     @MainActor static func postSaveRegression(root: URL) async throws {
@@ -187,12 +206,110 @@ import Darwin
         legacy.generation = nil
         let old = DownloadedIPA(url: files[0], appName: "Test", stamp: legacy)
         let decoded = try JSONDecoder().decode(DownloadedIPA.self, from: JSONEncoder().encode(old))
-        precondition(decoded.stamp?.generation == nil && decoded.issue(in: facts) == nil)
+        precondition(decoded.stamp?.generation == nil)
+        precondition(decoded.issue(in: facts) == "文件已变化")
+        precondition(decoded.verifiedStamp(in: facts) == nil)
         try Data("replace".utf8).write(to: files[1], options: .atomic)
         var fresh = selected
         let changed = await selected.checkedFacts()
         precondition(fresh.discardChanged(changed) && !fresh.files.contains(files[1]))
         print("PASS  Legacy history still loads and genuine post-save replacement is rejected")
+    }
+
+    static func legacyRewriteRegression(root: URL) async throws {
+        let url = root.appendingPathComponent("legacy.ipa").standardizedFileURL
+        let date = Date(timeIntervalSince1970: 1750000000)
+        try Data("ABCD".utf8).write(to: url)
+        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+        let saved = try Core.fileStamp(url)!
+        var legacy = saved
+        legacy.generation = nil
+        let entry = DownloadedIPA(url: url, appName: "Legacy", stamp: legacy)
+        let before = await entry.verifiedFile()
+        precondition(before.stamp == saved)
+        try await Task.sleep(for: .milliseconds(20))
+        let file = try FileHandle(forWritingTo: url)
+        try file.write(contentsOf: Data("EFGH".utf8))
+        try file.close()
+        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+        let facts = [url: IPAFileFact.read(url)]
+        var current = facts[url]!.stamp!
+        precondition(legacy.matchesRegularFile(current))
+        let after = await entry.verifiedFile()
+        precondition(after.stamp == nil && after.issue == "文件已变化")
+        precondition(entry.verifiedStamp(in: facts) == nil)
+        current.generation = nil
+        precondition(!entry.matchesDownload(current))
+        precondition(!DownloadedIPA(url: url, appName: "New", stamp: saved).matchesDownload(current))
+        let confirmed = DownloadedIPA(url: url, appName: "Confirmed", stamp: facts[url]?.stamp)
+        precondition(confirmed.verifiedStamp(in: facts) != nil)
+        print("PASS  Legacy equal-length edits with restored mtime require reconfirmation before sharing or trash")
+    }
+
+    static func copyConflictRegression(root: URL) throws {
+        let fm = FileManager.default
+        let payload = Data("completed".utf8), other = Data("external".utf8)
+        let source = root.appendingPathComponent("copy-stage.ipa")
+        try payload.write(to: source)
+        for existing in [false, true] {
+            let url = root.appendingPathComponent("destination-\(existing).ipa")
+            if existing { try Data("old".utf8).write(to: url) }
+            let target = try Core.OutputTarget(url)
+            var copied: URL?
+            do {
+                try target.copyAcrossVolumes(source) { from, local in
+                    copied = local
+                    try fm.copyItem(at: from, to: local)
+                    try other.write(to: url, options: .atomic)
+                }
+                preconditionFailure("overwrote a changed destination")
+            } catch is DeskError {}
+            precondition(!fm.fileExists(atPath: copied!.path))
+            precondition(try! Data(contentsOf: source) == payload)
+            precondition(try! Data(contentsOf: url) == other)
+        }
+        let retry = root.appendingPathComponent("retry.ipa")
+        try other.write(to: retry)
+        try Core.OutputTarget(retry).copyAcrossVolumes(source)
+        precondition(!fm.fileExists(atPath: source.path))
+        precondition(try! Data(contentsOf: retry) == payload)
+        precondition(try! Core.fileStamp(retry)!.mode & 0o777 == 0o600)
+        print("PASS  Cross-volume copy detects changed and newly created targets, cleans staging and permits retry")
+    }
+
+    static func offlineCleanupRegression(root: URL) throws {
+        let fm = FileManager.default
+        let parent = root.appendingPathComponent("volume")
+        let away = root.appendingPathComponent("unmounted")
+        let jobs = root.appendingPathComponent("records")
+        try Core.privateDirectory(parent)
+        let account = UUID()
+        let stage = try WorkStage.create(beside: parent.appendingPathComponent("app.ipa"), root: jobs, accountID: account)
+        let active = try WorkStage.create(beside: root.appendingPathComponent("busy.ipa"), root: jobs)
+        try Data("partial".utf8).write(to: stage.ipa)
+        try fm.moveItem(at: parent, to: away)
+        do {
+            try WorkStage.removeAccountJobs(account, root: jobs)
+            preconditionFailure("lost offline job")
+        } catch is DeskError {}
+        precondition(fm.fileExists(atPath: stage.registry.path))
+        try Core.privateDirectory(parent)
+        let abandoned = try WorkStage.create(beside: root.appendingPathComponent("old.ipa"), root: jobs)
+        try Core.writeJSON(["id": abandoned.id.uuidString, "path": abandoned.directory.path,
+                            "pid": Int32(99999999)], to: abandoned.registry)
+        do {
+            try WorkStage.recover(root: jobs)
+            preconditionFailure("accepted a different parent directory")
+        } catch is DeskError {}
+        precondition(fm.fileExists(atPath: stage.registry.path) && !fm.fileExists(atPath: abandoned.directory.path))
+        try fm.removeItem(at: parent)
+        try fm.moveItem(at: away, to: parent)
+        try WorkStage.recover(root: jobs)
+        precondition(!fm.fileExists(atPath: stage.registry.path) && !fm.fileExists(atPath: stage.directory.path))
+        precondition(fm.fileExists(atPath: active.directory.path))
+        try active.cleanup()
+        try active.cleanup()
+        print("PASS  Offline jobs survive remount, skip active jobs and do not block recovery of other volumes")
     }
 
     @MainActor static func batchTrashRegression(root: URL) async throws {
@@ -281,10 +398,16 @@ import Darwin
         try updateAttribute("first")
         let facts = [url: IPAFileFact.read(url)]
         let current = try Core.fileStamp(url)!
-        precondition(original != current && entry.matchesDownload(current))
-        precondition(entry.issue(in: facts) == nil && entry.verifiedStamp(in: facts) == current)
+        let hasGeneration = original.generation != nil && current.generation != nil
+        precondition(original != current && entry.matchesDownload(current) == hasGeneration)
         let action = await entry.verifiedFile()
-        precondition(action.issue == nil && action.stamp == current)
+        if hasGeneration {
+            precondition(entry.issue(in: facts) == nil && entry.verifiedStamp(in: facts) == current)
+            precondition(action.issue == nil && action.stamp == current)
+        } else {
+            precondition(entry.issue(in: facts) == "文件已变化" && entry.verifiedStamp(in: facts) == nil)
+            precondition(action.issue == "文件已变化" && action.stamp == nil)
+        }
         precondition(DownloadedIPA(url: url, appName: "Legacy").issue(in: facts) != nil)
         try await Task.sleep(for: .milliseconds(15))
         try updateAttribute("second")
@@ -293,7 +416,7 @@ import Darwin
         }
         precondition(outcome.failures.count == 1)
         let rechecked = await entry.check()
-        precondition(rechecked == nil)
+        precondition((rechecked == nil) == hasGeneration)
         let replacement = Core.FileStamp(device: original.device, inode: original.inode + 1, size: original.size,
             mode: original.mode, modifiedSeconds: original.modifiedSeconds, modifiedNanos: original.modifiedNanos,
             changedSeconds: original.changedSeconds, changedNanos: original.changedNanos)
@@ -504,5 +627,62 @@ import Darwin
             precondition(!query.editing && query.submitted.isEmpty && query.term.isEmpty)
         }
         print("PASS  Search edits, keyboard clearing and whitespace reset")
+
+        // Single-file context-menu trash replacement guard (before and after confirmation)
+        let singleTrashFile = root.appendingPathComponent("single-context-trash.ipa").standardizedFileURL
+        try Data("AAA".utf8).write(to: singleTrashFile)
+        let displayedStampA = try Core.fileStamp(singleTrashFile)!
+        let metaA = try JSONDecoder().decode(IPAMetadata.self, from: Data(#"{"path":"single-context-trash.ipa","status":"encrypted","name":"AppA","version":"1.0","bytes":3}"#.utf8))
+        let cachedEntryA = IPAStatusEntry(stamp: displayedStampA, metadata: metaA, icon: nil)
+        precondition(Core.verifiedSingleTrashStamp(for: singleTrashFile, displayed: nil) == nil)
+        precondition(Core.verifiedSingleTrashStamp(for: singleTrashFile, displayed: displayedStampA) != nil)
+        try Data("BBBBBB".utf8).write(to: singleTrashFile, options: .atomic)
+        let replacedStampB = try Core.fileStamp(singleTrashFile)!
+        precondition(Core.verifiedSingleTrashStamp(for: singleTrashFile, displayed: displayedStampA) == nil)
+        precondition(!cachedEntryA.matchesPinned(replacedStampB) && cachedEntryA.matchesPinned(displayedStampA))
+        let postConfirmRunner = Runner(verify: {})
+        var trashedPaths: [URL] = []
+        let postConfirmOutcome = try await postConfirmRunner.trashFiles([singleTrashFile], expected: [singleTrashFile.path: displayedStampA], move: { trashedPaths.append($0) }).get()
+        precondition(trashedPaths.isEmpty && postConfirmOutcome.removed.isEmpty && postConfirmOutcome.failures.count == 1)
+        print("PASS  Single-file context-menu trash rejects pre-confirm and post-confirm file replacement")
+
+        // Immediate SaveDestinationPlan snapshot prevents overwriting files created during async input checks
+        let saveInput = root.appendingPathComponent("save-plan-input.ipa")
+        let saveStage = root.appendingPathComponent("save-plan-stage.ipa")
+        let saveDest = root.appendingPathComponent("save-plan-new.decrypted.ipa")
+        let saveRetryDest = root.appendingPathComponent("save-plan-retry.decrypted.ipa")
+        try Data("original-input".utf8).write(to: saveInput)
+        try Data("processed-result".utf8).write(to: saveStage)
+        do {
+            _ = try Core.SaveDestinationPlan.captureSingleSave(saveInput, protecting: saveInput)
+            preconditionFailure("accepted aliasing single-save target")
+        } catch is DeskError {}
+        let capturedPlan = try Core.SaveDestinationPlan.captureSingleSave(saveDest, protecting: saveInput)
+        // Simulate external sync daemon creating saveDest while input inspection / decryption runs
+        try Data("external-synced-file".utf8).write(to: saveDest)
+        guard case .singleTarget(let pinnedTarget) = capturedPlan else { preconditionFailure("expected singleTarget") }
+        do {
+            try pinnedTarget.commit(saveStage, protecting: saveInput)
+            preconditionFailure("overwrote file created after Save panel confirmation")
+        } catch is DeskError {}
+        precondition(try! Data(contentsOf: saveDest) == Data("external-synced-file".utf8))
+        precondition(try! Data(contentsOf: saveStage) == Data("processed-result".utf8))
+        try Core.OutputTarget(saveRetryDest).commit(saveStage, protecting: saveInput)
+        precondition(try! Data(contentsOf: saveRetryDest) == Data("processed-result".utf8))
+        print("PASS  Immediate single-file OutputTarget snapshot protects files created after Save panel confirmation")
+
+        // Per-account purchaseStatus isolation across late download callbacks
+        let accountOne = UUID(), accountTwo = UUID()
+        let isolatedCatalog = DownloadCatalog()
+        isolatedCatalog.changeAccount(accountOne)
+        isolatedCatalog.changeAccount(accountTwo)
+        isolatedCatalog.recordPurchaseStatus(.unowned, for: "999", accountID: accountOne)
+        precondition(isolatedCatalog.purchaseStatus(for: "999", accountID: accountTwo) == nil && isolatedCatalog.purchaseStatus["999"] == nil)
+        isolatedCatalog.recordPurchaseStatus(.owned, for: "888", accountID: accountOne)
+        precondition(isolatedCatalog.purchaseStatus(for: "888", accountID: accountTwo) == nil && isolatedCatalog.purchaseStatus["888"] == nil)
+        isolatedCatalog.changeAccount(accountOne)
+        precondition(isolatedCatalog.purchaseStatus(for: "999", accountID: accountOne) == .unowned && isolatedCatalog.purchaseStatus["999"] == .unowned)
+        precondition(isolatedCatalog.purchaseStatus(for: "888", accountID: accountOne) == .owned && isolatedCatalog.purchaseStatus["888"] == .owned)
+        print("PASS  Late download purchase status callbacks stay isolated to the initiating account")
     }
 }
