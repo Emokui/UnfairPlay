@@ -141,6 +141,127 @@ import Darwin
         print("PASS  Update check keeps last result and distinguishes 503, rate limits and 404")
         try await regression162(root: root, session: session, id: id)
         try await downloadMetadataRegression(root: root)
+        try await batchTrashRegression(root: root)
+        try await postSaveRegression(root: root)
+    }
+
+    @MainActor static func postSaveRegression(root: URL) async throws {
+        let dir = root.appendingPathComponent(UUID().uuidString).standardizedFileURL
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let files = ["Fresh.ipa", "Fresh.decrypted.ipa"].map { dir.appendingPathComponent($0) }
+        var selection = IPASelection()
+        var cache = [URL: IPAStatusEntry]()
+        let meta = try JSONDecoder().decode(IPAMetadata.self, from: Data(#"{"path":"sample.ipa","status":"clear","version":"1.0"}"#.utf8))
+        for file in files {
+            let temp = dir.appendingPathComponent(UUID().uuidString)
+            try Data("new IPA".utf8).write(to: temp)
+            try Core.OutputTarget(file).commit(temp)
+            let stamp = try Core.fileStamp(file)!
+            selection.add(file, stamp: stamp)
+            cache[file] = IPAStatusEntry(stamp: stamp, metadata: meta, icon: nil)
+        }
+        let scan = IPAFolderScan(folder: dir, revision: 1, additionalFiles: files, selection: selection.files)
+        let selected = selection
+        var passes = 0
+        await scan.updateStatuses(for: files, cache: { cache }, apply: { cache = $0 }, observed: { facts in
+            passes += 1
+            selection.discardChanged(facts)
+        }, read: { _, baseline in
+            usleep(5000)
+            for f in files {
+                precondition(setxattr(f.path, "local.unfairplay.afterSave", "x", 1, 0, 0) == 0)
+            }
+            return baseline
+        })
+        let facts = await selection.checkedFacts()
+        if selected.stamps.values.allSatisfy({ $0.generation != nil }) {
+            precondition(passes == 2 && selection == selected && cache.count == 2)
+            precondition(!selection.discardChanged(facts))
+            for f in files {
+                precondition(cache[f]?.stamp == facts[f]?.stamp && cache[f]?.stamp != selection.stamps[f])
+                precondition(selection.stamps[f]!.matchesIPA(IPAFileFact.readable(f).stamp))
+            }
+            print("PASS  Fresh download and output remain selected across metadata-only rescan")
+        }
+        var legacy = selected.stamps[files[0]]!
+        legacy.generation = nil
+        let old = DownloadedIPA(url: files[0], appName: "Test", stamp: legacy)
+        let decoded = try JSONDecoder().decode(DownloadedIPA.self, from: JSONEncoder().encode(old))
+        precondition(decoded.stamp?.generation == nil && decoded.issue(in: facts) == nil)
+        try Data("replace".utf8).write(to: files[1], options: .atomic)
+        var fresh = selected
+        let changed = await selected.checkedFacts()
+        precondition(fresh.discardChanged(changed) && !fresh.files.contains(files[1]))
+        print("PASS  Legacy history still loads and genuine post-save replacement is rejected")
+    }
+
+    @MainActor static func batchTrashRegression(root: URL) async throws {
+        let manager = FileManager.default
+        enum Change: CaseIterable {
+            case attributes, reversed, beforeMove, replaced, rewritten, mode, noGeneration, missing
+        }
+        for change in Change.allCases {
+            let dir = root.appendingPathComponent(UUID().uuidString).standardizedFileURL
+            let moved = dir.appendingPathComponent("moved")
+            try manager.createDirectory(at: moved, withIntermediateDirectories: true)
+            var files = ["Sample.ipa", "Sample.decrypted.ipa"].map { dir.appendingPathComponent($0) }
+            if change == .reversed { files.reverse() }
+            let first = files[0], second = files[1]
+            let base = Date(timeIntervalSince1970: 1700000000)
+            var selection = IPASelection()
+            for file in files {
+                try Data("ABCD".utf8).write(to: file)
+                try manager.setAttributes([.posixPermissions: 0o600, .modificationDate: base], ofItemAtPath: file.path)
+                selection.add(file, stamp: try Core.fileStamp(file)!)
+            }
+            var expected = selection.expected
+            if change == .noGeneration { expected[second.path]?.generation = nil }
+            func touchMetadata() throws {
+                usleep(5000)
+                guard setxattr(second.path, "local.unfairplay.metadata", "tag", 3, 0, 0) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                let after = try Core.fileStamp(second)!
+                precondition(after != expected[second.path] && after.matchesRegularFile(expected[second.path]!))
+            }
+            if change == .beforeMove { try touchMetadata() }
+            let job = Runner()
+            let result = await job.trashFiles(files, expected: expected) { url in
+                try manager.moveItem(at: url, to: moved.appendingPathComponent(url.lastPathComponent))
+                guard url == first else { return }
+                switch change {
+                case .attributes, .reversed, .noGeneration:
+                    try touchMetadata()
+                case .beforeMove: break
+                case .replaced:
+                    try Data("ABCD".utf8).write(to: second, options: .atomic)
+                    try manager.setAttributes([.posixPermissions: 0o600, .modificationDate: base], ofItemAtPath: second.path)
+                case .rewritten:
+                    usleep(5000)
+                    let handle = try FileHandle(forWritingTo: second)
+                    try handle.write(contentsOf: Data("EFGH".utf8))
+                    try handle.close()
+                    try manager.setAttributes([.modificationDate: base], ofItemAtPath: second.path)
+                    let after = try Core.fileStamp(second)!
+                    precondition(after.matchesRegularFile(expected[second.path]!))
+                case .mode:
+                    try manager.setAttributes([.posixPermissions: 0o644], ofItemAtPath: second.path)
+                case .missing:
+                    try manager.moveItem(at: second, to: dir.appendingPathComponent("elsewhere.ipa"))
+                }
+            }
+            let outcome = try result.get()
+            let both = (change == .attributes || change == .reversed || change == .beforeMove) && expected[second.path]?.generation != nil
+            precondition(outcome.removed == (both ? Set(files.map(\.path)) : [first.path]), "\(change)")
+            precondition(outcome.failures.count == (both ? 0 : 1), "\(change)")
+            precondition(manager.fileExists(atPath: moved.appendingPathComponent(second.lastPathComponent).path) == both)
+            precondition(manager.fileExists(atPath: second.path) == (!both && change != .missing))
+            if !both {
+                let msg = Core.trashFailureMessage(moved: outcome.removed.count, failures: outcome.failures)
+                precondition(msg.contains("已移到废纸篓 1 份，未移走 1 份") && msg.contains(second.lastPathComponent))
+            }
+            print("PASS  Batch trash \(change) moved \(outcome.removed.count), skipped \(outcome.failures.count)")
+        }
     }
 
     @MainActor static func downloadMetadataRegression(root: URL) async throws {
