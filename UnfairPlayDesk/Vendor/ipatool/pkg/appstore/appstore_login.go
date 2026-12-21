@@ -21,10 +21,24 @@ import (
 
 var (
 	ErrAuthCodeRequired        = errors.New("auth code is required")
+	ErrInvalidAuthCode         = errors.New("invalid or expired 2FA code")
 	ErrAuthenticationAmbiguous = errors.New("apple did not confirm sign-in; check your password or use a verification code if you received one")
 	ErrInvalidCredentials      = errors.New("incorrect Apple account or password")
 	ErrVerificationRejected    = errors.New("apple did not accept the password and verification code")
 )
+
+type sentinelError struct {
+	target  error
+	message string
+}
+
+func (e sentinelError) Error() string {
+	return e.message
+}
+
+func (e sentinelError) Is(target error) bool {
+	return target == e.target
+}
 
 type authenticationMachineActionError struct {
 	action string
@@ -64,6 +78,13 @@ func (t *appstore) Login(input LoginInput) (LoginOutput, error) {
 		return LoginOutput{}, err
 	}
 
+	authCode, err := normalizeAuthCode(input.AuthCode)
+	if err != nil {
+		return LoginOutput{}, err
+	}
+
+	input.AuthCode = authCode
+
 	if t.authBackend != nil {
 		return t.nativeLogin(input)
 	}
@@ -72,10 +93,7 @@ func (t *appstore) Login(input LoginInput) (LoginOutput, error) {
 }
 
 func (t *appstore) legacyLogin(input LoginInput) (LoginOutput, error) {
-	authCode, err := normalizeAuthCode(input.AuthCode)
-	if err != nil {
-		return LoginOutput{}, err
-	}
+	authCode := input.AuthCode
 
 	macAddr, err := t.machine.MacAddress()
 	if err != nil {
@@ -165,7 +183,10 @@ func normalizeAuthCode(code string) (string, error) {
 		return r
 	}, code)
 	if len(code) != 6 || strings.IndexFunc(code, func(r rune) bool { return r < '0' || r > '9' }) != -1 {
-		return "", errors.New("2FA code must contain exactly six digits")
+		return "", sentinelError{
+			target:  ErrInvalidAuthCode,
+			message: "2FA code must contain exactly six digits",
+		}
 	}
 
 	return code, nil
@@ -272,15 +293,6 @@ func (t *appstore) loginContext(ctx context.Context, email, password, authCode, 
 		request = t.loginRequest(email, password, authCode, guid, request.URL, attempt, signer)
 	}
 
-	sf, err := res.GetHeader(HTTPHeaderStoreFront)
-	if errors.Is(err, http.ErrHeaderNotFound) {
-		sf, err = res.GetHeader(HTTPHeaderRequestStoreFront)
-	}
-
-	if err != nil {
-		return Account{}, NewErrorWithMetadata(fmt.Errorf("failed to get storefront header: %w", err), res)
-	}
-
 	pod, err := res.GetHeader(HTTPHeaderPod)
 	if err != nil && !errors.Is(err, http.ErrHeaderNotFound) {
 		return Account{}, NewErrorWithMetadata(fmt.Errorf("failed to get pod header: %w", err), res)
@@ -295,6 +307,11 @@ func (t *appstore) loginContext(ctx context.Context, email, password, authCode, 
 
 	if directoryServicesID == "" {
 		return Account{}, NewErrorWithMetadata(errors.New("apple returned no directory services identifier"), res)
+	}
+
+	sf, err := t.loginStorefront(res, directoryServicesID)
+	if err != nil {
+		return Account{}, NewErrorWithMetadata(err, res)
 	}
 
 	accountEmail := res.Data.Account.Email

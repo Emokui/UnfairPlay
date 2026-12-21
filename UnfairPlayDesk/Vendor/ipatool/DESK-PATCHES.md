@@ -1,6 +1,6 @@
 # UnfairPlay desktop patches
 
-Base: ipatool 2.8.0 desktop branch. CLI version: `2.8.0-desk.9`.
+Base: ipatool 2.8.0 desktop branch. CLI version: `2.8.0-desk.10`.
 
 Selected v2.8.1 changes: compact ARM64 Apple assets and legacy cache migration, process-local bundle reuse, shared immutable Mach-O preparation, bounded Unicorn JIT buffer, restore-image User-Agent/read-ahead, and authentication dialog response handling. Existing desktop authentication, account isolation, free-license acquisition, and purchased-app downloads remain.
 
@@ -15,6 +15,15 @@ Desktop changes:
 Default ad-hoc signing does not provide a permanent keychain application identity across changed builds. The desktop build script optionally accepts an existing signing identity; keychain access rules are not weakened. Recoverable passwords remain inside the existing protected credential backend.
 
 Automated regression suites, `go vet`, signature checks, and `--self-check` are executed locally; live Apple account authentication, App Store downloads, and privileged model setup remain user-verified.
+
+
+## Selected v2.8.2 stability & metadata updates (desk.10)
+
+- Recover and persist server-corrected account storefronts on `MZCommerce.CountryMismatch` during free-license acquisition using a single cross-process `.session.lock` atomic read-modify-write (`keychain.AtomicUpdater`) so concurrent token refreshes cannot be overwritten, preserve saved account storefronts across token refreshes (`X-Apple-Request-Store-Front` echo protection), emit updated `storeFront` and resolved two-letter `storeFrontCountry` fields immediately to the desktop GUI (including across user cancellations), and fall back to scoped Apple bags (`storefrontBagClient`) for new or unmapped storefront identifiers while keeping static mappings as a zero-latency fast path.
+- Allow up to three interactive 2FA code attempts during `auth login` and session refresh (`invalid 2FA code, please try again: `) using unbuffered line reads (`readLine`), while preserving desktop `ErrAuthenticationAmbiguous` confirmation prompts and non-interactive failure exit codes.
+- Retry transient network and HTTP (`429`/`5xx`) failures with cancellation-aware backoff when downloading Apple FCS HPKE recipient keys (`downloadAppleFCSKey`), keeping the desktop `imageClient` timeouts and SHA-256 `rangeJournal`.
+- Probe the tail (`bytes=-262144`) of remote IPAs, read ahead with bounded `Info.plist` windows, and strictly validate `Content-Range` bounds during historical version metadata reads while preserving context cancellation.
+- Detect `buyProductFailure` updated App Store Terms & Conditions redirects (`internal/store/terms`) and return `ErrTermsAcceptanceRequired` so the desktop UI prompts the user to review and confirm terms in the App Store instead of silently accepting legal agreements on their behalf.
 
 
 ## Store authentication & download hardening (desk.9)

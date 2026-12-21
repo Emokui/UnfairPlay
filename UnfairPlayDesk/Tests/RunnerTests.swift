@@ -507,6 +507,12 @@ import Security
         runner.append("\n")
         runner.append("enter 2FA code: ")
         precondition(runner.title == "等待输入双重认证验证码")
+        precondition(InputPrompt.match(runner.currentLine) == .verification && InputPrompt.verification.isVerification)
+        runner.append("\ninvalid 2FA code, please try again: ")
+        precondition(runner.title == "验证码无效，等待重新输入")
+        precondition(InputPrompt.match(runner.currentLine) == .verificationRetry && InputPrompt.verificationRetry.isVerification)
+        let termsHint = Core.errorHint("failed to purchase item: apple requires accepting updated App Store terms and conditions")
+        precondition(termsHint.contains("条款与条件") && termsHint.contains("无需清除本地登录"))
         runner.append("\n100%\n")
         precondition(runner.progress == 1)
         runner.append("\rdownloading 100% || (100/100 B) {\"message\":\"正在整理 IPA 与应用许可\",\"phase\":\"stage\"}\n")
@@ -734,7 +740,41 @@ import Security
         precondition(store.profiles.first(where: { $0.id == b.id })?.storeFront == "143441-1,29")
         precondition(store.add("Overwrite") == nil)
         precondition(try! Data(contentsOf: goodRoot.appendingPathComponent("profiles.json")) == external)
-        print("PASS: unreadable/corrupt registry write protection, optimistic update check, instance lock, bound account identity, duplicate prevention, pending-delete state and last-account selection")
+
+        StorefrontRegions.resetDynamicForTesting()
+        precondition(StorefrontRegions.country(forStoreFront: "987654-1,34") == nil)
+        let dynRoot = root.appendingPathComponent("dynamic-storefront-root")
+        var dynProfileID = UUID()
+        do {
+            let dynStore = Store(root: dynRoot, modelTool: nil)
+            let dynProfile = dynStore.add("Dynamic Region")!
+            dynProfileID = dynProfile.id
+            let cancelledOutput = #"{"sessionRefreshed":true,"email":"dyn@example.com","storeFront":"987654-1,34","storeFrontCountry":"AS"}"# + "\n"
+            let bound = try dynStore.bindRefreshedSession(dynProfileID, in: cancelledOutput)
+            precondition(bound)
+            precondition(dynStore.profiles.first?.storeFront == "987654-1,34")
+            precondition(dynStore.profiles.first?.storeFrontCountry == "AS")
+            precondition(StorefrontRegions.country(forStoreFront: "987654-1,34") == "AS")
+            precondition(DownloadCatalog.country(forStoreFront: "987654-1,34") == "AS")
+            precondition(StorefrontRegions.defaultOrder(current: "AS").contains(where: { $0.id == "AS" }))
+            precondition(StorefrontRegions.matches("987654").first?.id == "AS")
+        }
+        StorefrontRegions.resetDynamicForTesting()
+        precondition(StorefrontRegions.country(forStoreFront: "987654-1,34") == nil)
+        let dynReloadRoot = root.appendingPathComponent("dynamic-storefront-reload")
+        try Core.privateDirectory(dynReloadRoot)
+        try fm.copyItem(at: dynRoot.appendingPathComponent("profiles.json"), to: dynReloadRoot.appendingPathComponent("profiles.json"))
+        do {
+            let reloadedDynStore = Store(root: dynReloadRoot, modelTool: nil)
+            precondition(reloadedDynStore.storageReady)
+            precondition(reloadedDynStore.profiles.first(where: { $0.id == dynProfileID })?.storeFrontCountry == "AS")
+            precondition(StorefrontRegions.country(forStoreFront: "987654-1,34") == "AS")
+            precondition(DownloadCatalog.country(forStoreFront: "987654-1,34") == "AS")
+            try reloadedDynStore.markLoginCleared(dynProfileID)
+            precondition(reloadedDynStore.profiles.first(where: { $0.id == dynProfileID })?.storeFrontCountry == nil)
+        }
+        StorefrontRegions.resetDynamicForTesting()
+        print("PASS: unreadable/corrupt registry write protection, optimistic update check, instance lock, bound account identity, duplicate prevention, pending-delete state, dynamic storefront country persistence and last-account selection")
 
         let jobRoot = root.appendingPathComponent("jobs"); try Core.privateDirectory(jobRoot)
         let stage = try WorkStage.create(beside: root.appendingPathComponent("artifact.ipa"), root: jobRoot)

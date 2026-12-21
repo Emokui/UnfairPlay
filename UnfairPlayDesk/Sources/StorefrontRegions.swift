@@ -33,8 +33,69 @@ enum StorefrontRegions {
     private static let regionsByIdentifier = Dictionary(uniqueKeysWithValues: all.flatMap { region in
         region.codes.map { ($0, region) }
     })
+    private static let dynamicLock = NSLock()
+    private static var dynamicByStorefrontID: [String: Region] = [:]
+    private static var dynamicByCode: [String: Region] = [:]
 
-    static func name(for code: String) -> String { regionsByCode[code]?.name ?? code }
+    static func normalizedStorefrontID(_ storeFront: String?) -> String? {
+        guard let raw = (storeFront ?? "").split(whereSeparator: { $0 == "," || $0 == "-" }).first?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty, raw.utf8.allSatisfy({ (48...57).contains($0) }),
+              let number = UInt64(raw), number > 0, String(number) == raw else {
+            return nil
+        }
+        return raw
+    }
+
+    static func validCountryCode(_ raw: String?) -> String? {
+        guard let value = raw?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+              value.utf8.count == 2,
+              value.utf8.allSatisfy({ (65...90).contains($0) }) else {
+            return nil
+        }
+        return value
+    }
+
+    static func registerDynamic(storeFront: String?, countryCode: String?) {
+        guard let sfID = normalizedStorefrontID(storeFront),
+              let code = validCountryCode(countryCode),
+              regionsByIdentifier[sfID] == nil else {
+            return
+        }
+        let base = regionsByCode[code]
+        let localized = [chinese, traditionalChinese, english, Locale.current].compactMap { $0.localizedString(forRegionCode: code) }
+        let name = base?.name ?? displayNames[code] ?? localized.first ?? code
+        var codes = base?.codes ?? [code]
+        if !codes.contains(sfID) { codes.append(sfID) }
+        var names = [name] + (base?.names ?? localized) + (additionalNames[code] ?? [])
+        for extra in [code, sfID] where !names.contains(extra) { names.append(extra) }
+        let region = Region(id: code, name: name, codes: codes, names: names)
+        dynamicLock.withLock {
+            dynamicByStorefrontID[sfID] = region
+            if regionsByCode[code] == nil {
+                dynamicByCode[code] = region
+            }
+        }
+    }
+
+    #if DESK_TESTING
+    static func resetDynamicForTesting() {
+        dynamicLock.withLock {
+            dynamicByStorefrontID.removeAll()
+            dynamicByCode.removeAll()
+        }
+    }
+    #endif
+
+    static func name(for code: String) -> String {
+        let key = code.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if let region = regionsByCode[key] { return region.name }
+        if let dynamic = dynamicLock.withLock({ dynamicByCode[key] }) { return dynamic.name }
+        if validCountryCode(key) != nil {
+            return displayNames[key] ?? chinese.localizedString(forRegionCode: key) ?? key
+        }
+        return code
+    }
 
     static func defaultCountry(for storeFront: String?) -> String {
         country(forStoreFront: storeFront) ?? "US"
@@ -43,21 +104,32 @@ enum StorefrontRegions {
     static func country(forStoreFront storeFront: String?) -> String? {
         let id = (storeFront ?? "").split(whereSeparator: { $0 == "," || $0 == "-" }).first?
             .trimmingCharacters(in: .whitespacesAndNewlines).uppercased() ?? ""
-        return regionsByIdentifier[id]?.id
+        if let known = regionsByIdentifier[id]?.id { return known }
+        return dynamicLock.withLock { dynamicByStorefrontID[id]?.id }
     }
 
     static func defaultOrder(current: String) -> [Region] {
         let pinned = common.contains(current) ? common : common + [current]
-        return pinned.compactMap { regionsByCode[$0] } + all.filter { !pinned.contains($0.id) }
+        let extras = dynamicLock.withLock { Array(dynamicByCode.values) }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        let combined = all + extras
+        let byCode = Dictionary(uniqueKeysWithValues: combined.map { ($0.id, $0) })
+        return pinned.compactMap { byCode[$0] } + combined.filter { !pinned.contains($0.id) }
     }
 
     static func matches(_ input: String) -> [Region] {
         let query = normalized(input)
         guard !query.isEmpty else { return [] }
-        if let exact = regionsByIdentifier[query.uppercased()] { return [exact] }
-        let exactNames = all.filter { $0.names.contains { normalized($0) == query } }
+        let upper = query.uppercased()
+        if let exact = regionsByIdentifier[upper] ?? dynamicLock.withLock({ dynamicByStorefrontID[upper] ?? dynamicByCode[upper] }) {
+            return [exact]
+        }
+        let extras = dynamicLock.withLock { Array(dynamicByCode.values) }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        let combined = all + extras
+        let exactNames = combined.filter { $0.names.contains { normalized($0) == query } }
         if !exactNames.isEmpty { return exactNames }
-        return all.filter { region in
+        return combined.filter { region in
             region.names.contains { normalized($0).contains(query) } ||
                 region.codes.contains { $0.lowercased().hasPrefix(query) }
         }

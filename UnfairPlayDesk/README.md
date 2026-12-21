@@ -1,4 +1,4 @@
-# UnfairPlay 1.6.4（构建 70，源码版）
+# UnfairPlay 1.6.5（构建 71，源码版）
 
 UnfairPlay 是面向 Apple 芯片 Mac 的 App Store 应用搜索、IPA 下载与本地处理工具。最低部署目标为 macOS 14.0。
 
@@ -6,7 +6,7 @@ UnfairPlay 是面向 Apple 芯片 Mac 的 App Store 应用搜索、IPA 下载与
 
 ## 使用
 
-本地构建完成后，退出旧版本并打开项目目录中的 UnfairPlay-1.6.4.app。升级时沿用已有账户档案与模型。
+本地构建完成后，退出旧版本并打开项目目录中的 UnfairPlay-1.6.5.app。升级时沿用已有账户档案与模型。
 
 ### 一键安装
 
@@ -109,11 +109,11 @@ UnfairPlay 是面向 Apple 芯片 Mac 的 App Store 应用搜索、IPA 下载与
 Go 测试（在 `Vendor/ipatool` 运行）：
 
 ```sh
-go test -count=1 ./cmd ./pkg/keychain ./pkg/http ./pkg/appstore ./internal/cachelock ./internal/store ./internal/store/emulator ./internal/store/profile ./internal/storeauth ./internal/sap/assets ./internal/sap/machimage ./internal/sap/machine ./internal/sap/unicorn
+go test -count=1 ./cmd ./pkg/keychain ./pkg/http ./pkg/appstore ./internal/cachelock ./internal/store ./internal/store/emulator ./internal/store/profile ./internal/store/terms ./internal/storeauth ./internal/sap/assets ./internal/sap/machimage ./internal/sap/machine ./internal/sap/unicorn
 ```
 
 软件包只读自检：
 
 ```sh
-"../UnfairPlay-1.6.4.app/Contents/MacOS/UnfairPlayDesk" --self-check
+"../UnfairPlay-1.6.5.app/Contents/MacOS/UnfairPlayDesk" --self-check
 ```

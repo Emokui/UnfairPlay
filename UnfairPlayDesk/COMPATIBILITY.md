@@ -1,8 +1,8 @@
-# UnfairPlay 1.6.4 兼容性与验证范围
+# UnfairPlay 1.6.5 兼容性与验证范围
 
 应用面向 Apple 芯片 Mac，Swift、C 和 Go/cgo 的最低部署目标均为 macOS 14.0。模型初始化还取决于当前 macOS 构建的 FairPlay 数据布局。
 
-| 系统 | 部署目标覆盖 | 1.6.4 实机功能验证 |
+| 系统 | 部署目标覆盖 | 1.6.5 实机功能验证 |
 | --- | --- | --- |
 | macOS 14 | 是 | 待验证 |
 | macOS 15 | 是 | 待验证 |
@@ -26,5 +26,5 @@
 
 - [ipadn 公共目录搜索](https://github.com/mengangs/ipadn/blob/main/iPadn-iOS/iPadn/Services/StoreService.swift)：名称、ID、链接入口，公开目录与账户下载分开。
 - [Pastel 目录和版本记录](https://github.com/EEliberto/Pastel-macOS/blob/main/NodeProject/src/catalog.js)：公开版本索引、external version ID、从 Apple 下载指定版本。
-- [ipatool v2.8.1](https://github.com/majd/ipatool/releases/tag/v2.8.1)：本次选取的上游组件与运行时优化；桌面分支另有本地修复，未声称整仓升级为原版 v2.8.1。
+- [ipatool v2.8.1 / v2.8.2](https://github.com/majd/ipatool/releases/tag/v2.8.2)：选取的上游组件、地区纠偏、验证码重试与元数据预读优化；桌面分支另有本地安全与会话修复，未声称整仓等同于原版 v2.8.2。
 - [unfairplay](https://github.com/DrWhax/unfairplay)：继续使用现有初始化与解密引擎；它不负责 Apple 账户登录和 IPA 下载。

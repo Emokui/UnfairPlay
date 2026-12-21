@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	apphttp "github.com/majd/ipatool/v2/pkg/http"
@@ -32,11 +33,26 @@ type versionMetadata struct {
 	ReleaseDate    time.Time
 }
 
+// rangeReaderReadAhead is the minimum size of a remote read. archive/zip parses the central
+// directory through a 4 KiB bufio.Reader, so each miss reads ahead and later reads are served
+// from memory.
+const rangeReaderReadAhead int64 = 1 << 20
+
+// ipaTailProbeBytes is the suffix range fetched when opening a remote IPA for
+// metadata inspection. It typically captures both the total size (from
+// Content-Range) and the entire ZIP EOCD + central directory in a single request.
+const ipaTailProbeBytes int64 = 256 << 10
+
 type httpRangeReaderAt struct {
-	ctx    context.Context
-	client apphttp.Client[interface{}]
-	url    string
-	size   int64
+	ctx       context.Context
+	client    apphttp.Client[interface{}]
+	url       string
+	size      int64
+	readAhead int64
+
+	mu          sync.Mutex
+	windowStart int64
+	window      []byte
 }
 
 func newHTTPRangeReaderAt(client apphttp.Client[interface{}], url string) (*httpRangeReaderAt, int64, error) {
@@ -58,10 +74,78 @@ func newHTTPRangeReaderAtContext(ctx context.Context, client apphttp.Client[inte
 	}
 
 	return &httpRangeReaderAt{
-		ctx:    ctx,
-		client: client,
-		url:    url,
-		size:   size,
+		ctx:       ctx,
+		client:    client,
+		url:       url,
+		size:      size,
+		readAhead: rangeReaderReadAhead,
+	}, size, nil
+}
+
+// newIPATailRangeReaderAtContext attempts to fetch the tail of the remote IPA with a
+// single suffix-range request so archive/zip can read EOCD and the central
+// directory without extra round trips. Servers that reject suffix ranges fall
+// back to newHTTPRangeReaderAtContext.
+func newIPATailRangeReaderAtContext(ctx context.Context, client apphttp.Client[interface{}], url string) (*httpRangeReaderAt, int64, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, 0, ctx.Err()
+	}
+
+	if strings.TrimSpace(url) == "" {
+		return nil, 0, errors.New("url is empty")
+	}
+
+	req, err := client.NewRequest("GET", url, nil)
+	if err != nil {
+		return nil, 0, fmt.Errorf("failed to create request: %w", err)
+	}
+
+	if ctx != nil && req != nil {
+		req = req.WithContext(ctx)
+	}
+
+	req.Header.Set("Accept-Encoding", "identity")
+	req.Header.Set("Range", fmt.Sprintf("bytes=-%d", ipaTailProbeBytes))
+
+	res, err := client.Do(req)
+	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, 0, ctx.Err()
+		}
+
+		return newHTTPRangeReaderAtContext(ctx, client, url)
+	}
+
+	if res != nil && res.Body != nil {
+		defer res.Body.Close()
+	}
+
+	if res.StatusCode != http.StatusPartialContent {
+		return newHTTPRangeReaderAtContext(ctx, client, url)
+	}
+
+	start, end, size, err := parseContentRange(res.Header.Get("Content-Range"))
+	if err != nil || end != size-1 || end-start+1 > ipaTailProbeBytes {
+		return newHTTPRangeReaderAtContext(ctx, client, url)
+	}
+
+	data := make([]byte, end-start+1)
+	if _, err := io.ReadFull(res.Body, data); err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, 0, ctx.Err()
+		}
+
+		return newHTTPRangeReaderAtContext(ctx, client, url)
+	}
+
+	return &httpRangeReaderAt{
+		ctx:         ctx,
+		client:      client,
+		url:         url,
+		size:        size,
+		readAhead:   rangeReaderReadAhead,
+		windowStart: start,
+		window:      data,
 	}, size, nil
 }
 
@@ -91,35 +175,47 @@ func remoteFileSize(ctx context.Context, client apphttp.Client[interface{}], url
 		return 0, fmt.Errorf("expected partial content response, got status %d", res.StatusCode)
 	}
 
-	size, err := parseContentRangeSize(res.Header.Get("Content-Range"))
+	start, end, size, err := parseContentRange(res.Header.Get("Content-Range"))
 	if err != nil {
 		return 0, err
+	}
+
+	if start != 0 || end != 0 {
+		return 0, fmt.Errorf("unexpected content range for size probe: bytes %d-%d/%d", start, end, size)
 	}
 
 	return size, nil
 }
 
-func parseContentRangeSize(header string) (int64, error) {
+func parseContentRange(header string) (int64, int64, int64, error) {
 	if header == "" {
-		return 0, errors.New("content range is empty")
+		return 0, 0, 0, errors.New("content range is empty")
 	}
 
-	slash := strings.LastIndex(header, "/")
-	if slash == -1 || slash == len(header)-1 {
-		return 0, fmt.Errorf("invalid content range: %s", header)
+	unitAndRange, sizeText, ok := strings.Cut(header, "/")
+	if !ok {
+		return 0, 0, 0, fmt.Errorf("invalid content range: %s", header)
 	}
 
-	sizeText := header[slash+1:]
-	if sizeText == "*" {
-		return 0, fmt.Errorf("invalid content range size: %s", sizeText)
+	rangeText, ok := strings.CutPrefix(unitAndRange, "bytes ")
+	if !ok {
+		return 0, 0, 0, fmt.Errorf("invalid content range: %s", header)
 	}
 
-	size, err := strconv.ParseInt(sizeText, 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("failed to parse content range size: %w", err)
+	startText, endText, ok := strings.Cut(rangeText, "-")
+	if !ok {
+		return 0, 0, 0, fmt.Errorf("invalid content range: %s", header)
 	}
 
-	return size, nil
+	start, startErr := strconv.ParseInt(startText, 10, 64)
+	end, endErr := strconv.ParseInt(endText, 10, 64)
+	size, sizeErr := strconv.ParseInt(sizeText, 10, 64)
+
+	if startErr != nil || endErr != nil || sizeErr != nil || start < 0 || end < start || end >= size {
+		return 0, 0, 0, fmt.Errorf("invalid content range: %s", header)
+	}
+
+	return start, end, size, nil
 }
 
 func (r *httpRangeReaderAt) ReadAt(p []byte, off int64) (int, error) {
@@ -139,16 +235,52 @@ func (r *httpRangeReaderAt) ReadAt(p []byte, off int64) (int, error) {
 		return 0, io.EOF
 	}
 
-	requestEnd := off + int64(len(p)) - 1
-	rangeEnd := requestEnd
+	readLength := min(int64(len(p)), r.size-off)
+	end := off + readLength
 
-	if rangeEnd >= r.size {
-		rangeEnd = r.size - 1
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	windowStart, window := r.windowStart, r.window
+
+	var readErr error
+
+	if off < r.windowStart || end > r.windowStart+int64(len(r.window)) {
+		readAhead := r.readAhead
+		if readAhead <= 0 {
+			readAhead = rangeReaderReadAhead
+		}
+
+		fetchEnd := off + min(max(int64(len(p)), readAhead), r.size-off)
+
+		window, readErr = r.fetch(off, fetchEnd-1)
+		windowStart = off
+
+		// Only complete responses become cache entries. A valid partial prefix
+		// can still satisfy this read without replacing the previous window.
+		if readErr == nil {
+			r.windowStart = windowStart
+			r.window = window
+		}
 	}
 
+	n := copy(p[:readLength], window[off-windowStart:])
+	if int64(n) < readLength {
+		return n, readErr
+	}
+
+	if n < len(p) {
+		return n, io.EOF
+	}
+
+	return n, nil
+}
+
+// fetch downloads bytes start...stop (inclusive) with a single range request.
+func (r *httpRangeReaderAt) fetch(start, stop int64) ([]byte, error) {
 	req, err := r.client.NewRequest("GET", r.url, nil)
 	if err != nil {
-		return 0, fmt.Errorf("failed to create request: %w", err)
+		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
 	if r.ctx != nil && req != nil {
@@ -156,11 +288,11 @@ func (r *httpRangeReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	}
 
 	req.Header.Set("Accept-Encoding", "identity")
-	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", off, rangeEnd))
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, stop))
 
 	res, err := r.client.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("request failed: %w", err)
+		return nil, fmt.Errorf("request failed: %w", err)
 	}
 
 	if res != nil && res.Body != nil {
@@ -168,25 +300,26 @@ func (r *httpRangeReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	}
 
 	if res.StatusCode != http.StatusPartialContent {
-		return 0, fmt.Errorf("expected partial content response, got status %d", res.StatusCode)
+		return nil, fmt.Errorf("expected partial content response, got status %d", res.StatusCode)
 	}
 
-	readLength := int(rangeEnd-off) + 1
-
-	n, err := io.ReadFull(res.Body, p[:readLength])
-	if err == io.ErrUnexpectedEOF || err == io.EOF {
-		return n, io.EOF
-	}
-
+	actualStart, actualStop, actualSize, err := parseContentRange(res.Header.Get("Content-Range"))
 	if err != nil {
-		return n, fmt.Errorf("failed to read response body: %w", err)
+		return nil, err
 	}
 
-	if requestEnd >= r.size {
-		return n, io.EOF
+	if actualStart != start || actualStop != stop || actualSize != r.size {
+		return nil, fmt.Errorf("unexpected content range: bytes %d-%d/%d, expected bytes %d-%d/%d", actualStart, actualStop, actualSize, start, stop, r.size)
 	}
 
-	return n, nil
+	data := make([]byte, stop-start+1)
+
+	n, err := io.ReadFull(res.Body, data)
+	if err != nil {
+		return data[:n], fmt.Errorf("failed to read response body: %w", err)
+	}
+
+	return data, nil
 }
 
 func (t *appstore) readVersionMetadataFromIPA(url string) (versionMetadata, error) {
@@ -194,7 +327,7 @@ func (t *appstore) readVersionMetadataFromIPA(url string) (versionMetadata, erro
 }
 
 func (t *appstore) readVersionMetadataFromIPAContext(ctx context.Context, url string) (versionMetadata, error) {
-	reader, size, err := newHTTPRangeReaderAtContext(ctx, t.httpClient, url)
+	reader, size, err := newIPATailRangeReaderAtContext(ctx, t.httpClient, url)
 	if err != nil {
 		return versionMetadata{}, err
 	}
@@ -208,6 +341,13 @@ func (t *appstore) readVersionMetadataFromIPAContext(ctx context.Context, url st
 		if !isMainAppInfoPlist(file.Name) {
 			continue
 		}
+
+		// Bound the Info.plist fetch to the local header + compressed payload
+		// instead of pulling a full 1 MiB read-ahead window.
+		reader.mu.Lock()
+		expected := int64(file.CompressedSize64) + int64(len(file.Name)) + 4096
+		reader.readAhead = min(rangeReaderReadAhead, max(expected, 16<<10))
+		reader.mu.Unlock()
 
 		metadata, err := readVersionMetadataFromInfoPlist(file)
 		if err != nil {

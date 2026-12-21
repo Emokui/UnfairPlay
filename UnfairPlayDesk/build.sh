@@ -23,7 +23,7 @@ else
   PROJECT_DIR="$PWD"
   (
     cd Vendor/ipatool
-    CLANG_MODULE_CACHE_PATH="$PROJECT_DIR/build/clang-cache" GOCACHE="$PROJECT_DIR/build/go-cache" GOMODCACHE="$PROJECT_DIR/build/go-mod" "$GO_TOOL" build -trimpath -buildvcs=false -ldflags '-X github.com/majd/ipatool/v2/cmd.version=2.8.0-desk.9' -o "$PROJECT_DIR/build/ipatool" .
+    CLANG_MODULE_CACHE_PATH="$PROJECT_DIR/build/clang-cache" GOCACHE="$PROJECT_DIR/build/go-cache" GOMODCACHE="$PROJECT_DIR/build/go-mod" "$GO_TOOL" build -trimpath -buildvcs=false -ldflags '-X github.com/majd/ipatool/v2/cmd.version=2.8.0-desk.10' -o "$PROJECT_DIR/build/ipatool" .
   )
   (
     cd Vendor/unfairplay

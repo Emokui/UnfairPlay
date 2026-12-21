@@ -6,7 +6,7 @@ private extension InputPrompt {
         case .account: "person.crop.circle"
         case .password, .passphrase: "key.horizontal"
         case .verification: "lock.shield"
-        case .verificationChoice: "exclamationmark.shield"
+        case .verificationRetry, .verificationChoice: "exclamationmark.shield"
         }
     }
     var message: String {
@@ -14,6 +14,7 @@ private extension InputPrompt {
         case .account: "输入 Apple 账户的邮箱地址或手机号。"
         case .password: "输入 Apple 账户密码以继续。"
         case .verification: "输入 Apple 为本次登录提供的 6 位验证码。"
+        case .verificationRetry: "上一次输入的 6 位验证码未通过验证或已过期，请重新输入最新验证码。"
         case .verificationChoice: "请先核对 Apple 账户和密码。已收到本次登录验证码时，可以继续输入。"
         case .passphrase: "输入本地凭据库的解锁口令。它与 Apple 账户密码不同。"
         }
@@ -32,7 +33,7 @@ struct CredentialSheet: View {
 
     private var activePrompt: InputPrompt { confirmedCode ? .verification : prompt }
     private var valid: Bool {
-        activePrompt == .verification ? value.count == 6 : !value.isEmpty
+        activePrompt.isVerification ? value.count == 6 : !value.isEmpty
     }
     private func send() {
         guard valid else { return }
@@ -53,7 +54,8 @@ struct CredentialSheet: View {
                     Button("已收到验证码") { confirmedCode = true }
                         .buttonStyle(DeskPrimaryButtonStyle(compact: true)).keyboardShortcut(.defaultAction)
                 } else {
-                    Button(activePrompt == .verification ? "验证" : "继续", action: send)
+                    let submitTitle = activePrompt == .verificationRetry ? "重新验证" : (activePrompt == .verification ? "验证" : "继续")
+                    Button(submitTitle, action: send)
                         .buttonStyle(DeskPrimaryButtonStyle(compact: true)).keyboardShortcut(.defaultAction).disabled(!valid)
                 }
             }
@@ -69,7 +71,7 @@ struct CredentialSheet: View {
                     else { SecureField(activePrompt.title, text: $value) }
                 case .passphrase:
                     SecureField(activePrompt.title, text: $value)
-                case .verification:
+                case .verification, .verificationRetry:
                     TextField("6 位验证码", text: $value).monospacedDigit()
                         .onChange(of: value) {
                             let digits = String(value.filter { "0123456789".contains($0) }.prefix(6))

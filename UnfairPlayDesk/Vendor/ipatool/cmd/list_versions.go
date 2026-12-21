@@ -52,7 +52,7 @@ func ListVersionsCmd() *cobra.Command {
 					}
 
 					acc = loginResult.Account
-					emitRefreshedSession(acc)
+					emitRefreshedSession(store, acc)
 				}
 
 				app := appstore.App{ID: appID}
@@ -75,7 +75,7 @@ func ListVersionsCmd() *cobra.Command {
 					Str("bundleID", app.BundleID).
 					Bool("success", true)
 				if refreshed {
-					event = event.Str("email", acc.Email).Str("storeFront", acc.StoreFront)
+					event = logAccountSessionFields(event, store, acc)
 				}
 				event.Send()
 

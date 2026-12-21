@@ -124,6 +124,17 @@ func testRangeBounds(header string, size int) (int, int, error) {
 		return 0, 0, fmt.Errorf("invalid range header: %s", header)
 	}
 
+	if parts[0] == "" {
+		suffix, err := strconv.Atoi(parts[1])
+		if err != nil || suffix <= 0 {
+			return 0, 0, fmt.Errorf("failed to parse suffix range: %s", header)
+		}
+
+		start := max(0, size-suffix)
+
+		return start, size - 1, nil
+	}
+
 	start, err := strconv.Atoi(parts[0])
 	if err != nil {
 		return 0, 0, fmt.Errorf("failed to parse range start: %w", err)
@@ -165,6 +176,25 @@ var _ = Describe("HTTPRangeReaderAt", func() {
 		Expect(err).To(Equal(io.EOF))
 		Expect(string(buf[:n])).To(Equal("ef"))
 		Expect(rangeLog).To(ContainElement("bytes=4-5"))
+	})
+
+	It("serves small sequential reads from one read-ahead request", func() {
+		data := bytes.Repeat([]byte("0123456789abcdef"), 4096)
+		rangeLog := []string{}
+		server, _, _ := testIPAServerWithRangeLog(data, &rangeLog)
+		defer server.Close()
+
+		reader, _, err := newHTTPRangeReaderAt(newDownloadTestClient(), server.URL)
+		Expect(err).NotTo(HaveOccurred())
+
+		buf := make([]byte, 4096)
+		for off := int64(1024); off+int64(len(buf)) <= int64(len(data)); off += int64(len(buf)) {
+			n, err := reader.ReadAt(buf, off)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(buf[:n]).To(Equal(data[off : off+int64(n)]))
+		}
+
+		Expect(rangeLog).To(Equal([]string{"bytes=0-0", fmt.Sprintf("bytes=1024-%d", len(data)-1)}))
 	})
 })
 

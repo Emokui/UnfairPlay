@@ -336,18 +336,37 @@ enum Core {
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   json["success"] as? Bool == true || json["sessionRefreshed"] as? Bool == true, json["email"] is String,
                   let value = json["storeFront"] as? String else { continue }
+            if let country = StorefrontRegions.validCountryCode(json["storeFrontCountry"] as? String) {
+                StorefrontRegions.registerDynamic(storeFront: value, countryCode: country)
+            }
             return value
         }
         return nil
     }
-    static func refreshedSession(in output: String) -> (email: String, storeFront: String?)? {
+    static func storeFrontCountry(in output: String) -> String? {
+        for line in output.components(separatedBy: .newlines).reversed() {
+            guard let start = line.firstIndex(of: "{"), let data = String(line[start...]).data(using: .utf8),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  json["success"] as? Bool == true || json["sessionRefreshed"] as? Bool == true, json["email"] is String,
+                  json["storeFront"] is String else { continue }
+            let sf = json["storeFront"] as? String
+            let explicit = StorefrontRegions.validCountryCode(json["storeFrontCountry"] as? String)
+            if let explicit { StorefrontRegions.registerDynamic(storeFront: sf, countryCode: explicit) }
+            return explicit ?? StorefrontRegions.country(forStoreFront: sf)
+        }
+        return nil
+    }
+    static func refreshedSession(in output: String) -> (email: String, storeFront: String?, storeFrontCountry: String?)? {
         for line in output.components(separatedBy: .newlines).reversed() {
             guard let start = line.firstIndex(of: "{"), let data = String(line[start...]).data(using: .utf8),
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   json["sessionRefreshed"] as? Bool == true,
                   let email = (json["email"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
                   !email.isEmpty else { continue }
-            return (email, json["storeFront"] as? String)
+            let sf = json["storeFront"] as? String
+            let cc = StorefrontRegions.validCountryCode(json["storeFrontCountry"] as? String)
+            if let cc { StorefrontRegions.registerDynamic(storeFront: sf, countryCode: cc) }
+            return (email, sf, cc ?? StorefrontRegions.country(forStoreFront: sf))
         }
         return nil
     }
@@ -447,6 +466,9 @@ enum Core {
             return "此账户的加密会话或密钥不可用，请在账户菜单清除此账户登陆，再重新登录。"
         }
         if value.contains("account session was cleared") { return "此账户的登录信息已清除，请重新登录。" }
+        if value.contains("accepting updated app store terms") || value.contains("app store terms and conditions") {
+            return "Apple 要求此账户先阅读并同意最新的 App Store 条款与条件。请先用同一个 Apple ID 在系统 App Store 或 iOS 设备上确认新条款，再回来重试（无需清除本地登录）。"
+        }
         if value.contains("free app license rejected after sign-in refresh") { return "Apple 在重新验证后仍未发放免费许可。请先用同一个 Apple ID 在 App Store 点「获取」，再回来下载。" }
         if value.contains("unsupported") && (value.contains("build") || value.contains("fairplay")) { return "当前系统构建暂未受内置工具支持，请升级工具后再初始化；不要放宽校验或强行生成模型。" }
         if value.contains("license is required") { return "当前 ID 尚未取得此应用许可。若自动获取未成功，请用此 ID 在 App Store 获取或购买应用后重试，无需清除登录。" }

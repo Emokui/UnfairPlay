@@ -11,6 +11,7 @@ import (
 	"github.com/avast/retry-go"
 	events "github.com/majd/ipatool/v2/internal/progress"
 	"github.com/majd/ipatool/v2/pkg/appstore"
+	"github.com/rs/zerolog"
 	"github.com/schollz/progressbar/v3"
 	"github.com/spf13/cobra"
 )
@@ -79,6 +80,7 @@ func downloadCmdWithAppStore(appStore func() appstore.AppStore) *cobra.Command {
 			purchaseRequired := false
 			purchased := false
 			refreshed := false
+			storefrontUpdated := false
 			interactive := isInteractive(cmd.Context())
 
 			stage := newStageReporter()
@@ -94,7 +96,7 @@ func downloadCmdWithAppStore(appStore func() appstore.AppStore) *cobra.Command {
 						return errors.New("download account does not match selected profile after refreshing sign-in")
 					}
 					acc = loginResult.Account
-					emitRefreshedSession(acc)
+					emitRefreshedSession(store, acc)
 				}
 
 				app := appstore.App{ID: appID, BundleID: bundleID}
@@ -121,12 +123,19 @@ func downloadCmdWithAppStore(appStore func() appstore.AppStore) *cobra.Command {
 
 				if purchaseRequired {
 					stage("正在获取免费应用许可")
+					var correctedStoreFront string
 					err := store.Purchase(appstore.PurchaseInput{
-						Context:  cmd.Context(),
-						Account:  acc,
-						App:      app,
-						Platform: platform,
+						Context:             cmd.Context(),
+						Account:             acc,
+						App:                 app,
+						Platform:            platform,
+						CorrectedStoreFront: &correctedStoreFront,
 					})
+					if correctedStoreFront != "" && correctedStoreFront != acc.StoreFront {
+						acc.StoreFront = correctedStoreFront
+						storefrontUpdated = true
+						emitRefreshedSession(store, acc)
+					}
 					if err != nil && !errors.Is(err, appstore.ErrLicenseAlreadyExists) {
 						if refreshed && appstore.IsSessionRefreshRequired(err) {
 							return fmt.Errorf("free app license rejected after sign-in refresh: %w", err)
@@ -180,8 +189,8 @@ func downloadCmdWithAppStore(appStore func() appstore.AppStore) *cobra.Command {
 					Str("output", out.DestinationPath).
 					Bool("purchased", purchased).
 					Bool("success", true)
-				if refreshed {
-					event = event.Str("email", acc.Email).Str("storeFront", acc.StoreFront)
+				if refreshed || storefrontUpdated {
+					event = logAccountSessionFields(event, store, acc)
 				}
 				event.Send()
 
@@ -230,39 +239,37 @@ func isInteractive(ctx context.Context) bool {
 }
 
 func refreshDownloadLogin(ctx context.Context, store appstore.AppStore, account appstore.Account, interactive bool) (appstore.LoginOutput, error) {
-	input := appstore.LoginInput{Context: ctx, Email: account.Email, Password: account.Password}
-	if input.Password == "" && interactive {
-		password, err := readPrompt("enter password: ", true)
+	password := account.Password
+	if password == "" && interactive {
+		value, err := readPrompt("enter password: ", true)
 		if err != nil {
 			return appstore.LoginOutput{}, err
 		}
-		input.Password = password
+		password = value
 	}
-	output, err := store.Login(input)
-	if !interactive || !canProvideVerificationCode(err) {
-		return output, err
-	}
-	code, err := readVerificationCode(err)
-	if err != nil {
-		return appstore.LoginOutput{}, err
-	}
-	input.AuthCode = code
-	return store.Login(input)
+	return runInteractiveLogin(ctx, store, account.Email, password, "", interactive)
 }
 
-func emitRefreshedSession(acc appstore.Account) {
+func logAccountSessionFields(event *zerolog.Event, store appstore.AppStore, acc appstore.Account) *zerolog.Event {
+	event = event.Str("email", acc.Email).Str("storeFront", acc.StoreFront)
+	if country := appstore.ResolveAccountCountry(store, acc.StoreFront); country != "" {
+		event = event.Str("storeFrontCountry", country)
+	}
+	return event
+}
+
+func emitRefreshedSession(store appstore.AppStore, acc appstore.Account) {
 	if dependencies.Logger == nil {
 		return
 	}
-	dependencies.Logger.Log().
-		Str("email", acc.Email).
-		Str("storeFront", acc.StoreFront).
+	logAccountSessionFields(dependencies.Logger.Log(), store, acc).
 		Bool("sessionRefreshed", true).
 		Send()
 }
 
 func wrapSessionRefreshError(cause, err error) error {
 	if canProvideVerificationCode(err) ||
+		errors.Is(err, appstore.ErrInvalidAuthCode) ||
 		errors.Is(err, appstore.ErrInvalidCredentials) ||
 		errors.Is(err, appstore.ErrVerificationRejected) {
 		return fmt.Errorf("failed to refresh Apple login: %w", err)

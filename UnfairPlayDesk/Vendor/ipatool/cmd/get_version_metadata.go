@@ -66,7 +66,7 @@ func getVersionMetadataCmdWithAppStore(appStore func() appstore.AppStore) *cobra
 					}
 
 					acc = loginResult.Account
-					emitRefreshedSession(acc)
+					emitRefreshedSession(store, acc)
 				}
 
 				app := appstore.App{ID: appID}
@@ -96,7 +96,7 @@ func getVersionMetadataCmdWithAppStore(appStore func() appstore.AppStore) *cobra
 					Time("releaseDate", out.ReleaseDate).
 					Bool("success", true)
 				if refreshed {
-					event = event.Str("email", acc.Email).Str("storeFront", acc.StoreFront)
+					event = logAccountSessionFields(event, store, acc)
 				}
 				event.Send()
 

@@ -336,6 +336,7 @@ struct ContentView: View {
         }
         .onChange(of: catalog.country) { if page == .download { resumeCatalog() } }
         .onChange(of: store.selectedProfile?.storeFront) { syncAccountRegion() }
+        .onChange(of: store.selectedProfile?.storeFrontCountry) { syncAccountRegion() }
         .onChange(of: canDownload) { syncAccountRegion() }
     }
 
@@ -365,11 +366,11 @@ struct ContentView: View {
             }.padding(24).frame(width: 380).onAppear { addIDFocused = true }
         }
         .sheet(isPresented: Binding(get: { runner.canReply && !showAddID && selectedReport == nil && trashRequest == nil && confirmationPrompt == nil && renamingProfile == nil }, set: { presented in
-            if !presented && runner.canReply && !showAddID && selectedReport == nil && trashRequest == nil && confirmationPrompt == nil && renamingProfile == nil { runner.stop() }
+            if !presented && runner.canReply && Date().timeIntervalSince(runner.lastReplyAt) > 0.35 && !showAddID && selectedReport == nil && trashRequest == nil && confirmationPrompt == nil && renamingProfile == nil { runner.stop() }
         })) {
             if let prompt = runner.inputPrompt {
                 CredentialSheet(prompt: prompt, account: operationAccount, submit: runner.reply, cancel: runner.stop)
-                    .id(prompt).interactiveDismissDisabled()
+                    .id("\(prompt)-\(runner.promptSequence)").interactiveDismissDisabled()
             }
         }
         .sheet(isPresented: Binding(
@@ -860,6 +861,24 @@ struct ContentView: View {
             }
         }
         .disabled(runner.busy || !store.storageReady)
+    }
+
+    private func promptTermsAcceptance(_ account: Profile) {
+        confirmationPrompt = DeskConfirmationPrompt(
+            symbol: "doc.text.magnifyingglass",
+            title: "需要先确认最新 App Store 条款",
+            subtitle: account.appleID ?? account.name,
+            message: "Apple 要求此账户先阅读并同意更新后的 App Store 条款与条件，UnfairPlay 不会静默代您签署协议。",
+            highlights: [
+                "请使用同一 Apple ID 在系统 App Store 或 iOS 设备上阅读并同意最新条款",
+                "确认完成后直接返回重试获取或下载即可，无需清除本地登录会话"
+            ],
+            confirmTitle: "打开 App Store",
+            destructive: false,
+            action: {
+                NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/App Store.app"))
+            }
+        )
     }
 
     private func promptClearLogin(_ account: Profile) {
@@ -1451,27 +1470,35 @@ struct ContentView: View {
                     verifiedAccounts[id] = nil
                     accountsNeedingLogin.insert(id)
                 }
-                if !runner.cancelled {
-                    do {
-                        if try store.bindRefreshedSession(id, in: runner.output) {
-                            if !needsLogin { noteVerified(id) }
-                            if store.selected == id { syncAccountRegion() }
-                        }
-                    } catch {
-                        runner.markDiagnosticFailure("账户身份校验未通过", detail: error.localizedDescription)
-                        alertText = error.localizedDescription; runner.title = "账户身份校验未通过"; done?(false); return
+                // Even if the user cancelled a subsequent download step, an earlier
+                // session refresh or CountryMismatch correction already committed to
+                // session-v1.enc must be mirrored into profiles.json and the UI.
+                do {
+                    if try store.bindRefreshedSession(id, in: runner.output) {
+                        if !needsLogin { noteVerified(id) }
+                        if store.selected == id { syncAccountRegion() }
                     }
+                } catch {
+                    runner.markDiagnosticFailure("账户身份校验未通过", detail: error.localizedDescription)
+                    alertText = error.localizedDescription; runner.title = "账户身份校验未通过"; done?(false); return
                 }
                 if args.first != "get-version-metadata" {
-                    if !runner.cancelled && args.first == "download" && needsLogin { accountToLogin = account }
-                    showOperationFailure(title)
+                    let termsRequired = !runner.cancelled && error.contains("accepting updated app store terms")
+                    if termsRequired {
+                        promptTermsAcceptance(account)
+                    } else {
+                        if !runner.cancelled && args.first == "download" && needsLogin { accountToLogin = account }
+                        showOperationFailure(title)
+                    }
                 }
                 done?(false); return
             }
             if login {
                 do {
                     guard let email = Core.email(in: runner.output) else { throw DeskError("未能验证登录账户身份，请查看输出后重试。") }
-                    try store.bindIdentity(id, email: email, storeFront: Core.storeFront(in: runner.output))
+                    let sf = Core.storeFront(in: runner.output)
+                    let sfCountry = Core.storeFrontCountry(in: runner.output)
+                    try store.bindIdentity(id, email: email, storeFront: sf, storeFrontCountry: sfCountry)
                     noteVerified(id)
                     if store.selected == id {
                         catalog.updateAccountCountry(store.selectedProfile?.storeFront, afterLogin: true)
@@ -1487,7 +1514,9 @@ struct ContentView: View {
                 }
             } else if let email = Core.email(in: runner.output) {
                 do {
-                    try store.bindIdentity(id, email: email, storeFront: Core.storeFront(in: runner.output))
+                    let sf = Core.storeFront(in: runner.output)
+                    let sfCountry = Core.storeFrontCountry(in: runner.output)
+                    try store.bindIdentity(id, email: email, storeFront: sf, storeFrontCountry: sfCountry)
                     noteVerified(id)
                     if store.selected == id { syncAccountRegion() }
                 } catch {

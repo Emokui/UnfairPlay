@@ -38,7 +38,7 @@ if [[ ! -x "$GO_TOOL" ]]; then GO_TOOL="$(command -v go)"; fi
  export CLANG_MODULE_CACHE_PATH="$PROJECT_DIR/build/clang-cache" GOCACHE="$PROJECT_DIR/build/go-cache" GOMODCACHE="$PROJECT_DIR/build/go-mod"
  "$GO_TOOL" vet ./cmd ./pkg/... ./internal/...
  "$GO_TOOL" test -count=1 ./cmd ./pkg/keychain ./pkg/http ./pkg/appstore
- "$GO_TOOL" test -count=1 ./internal/cachelock ./internal/store ./internal/store/emulator ./internal/store/profile ./internal/storeauth
+ "$GO_TOOL" test -count=1 ./internal/cachelock ./internal/store ./internal/store/emulator ./internal/store/profile ./internal/store/terms ./internal/storeauth
  "$GO_TOOL" test -count=1 ./internal/sap/assets ./internal/sap/machimage ./internal/sap/machine ./internal/sap/unicorn
  if [[ "${DESK_LIVE_SAP_TEST:-0}" == "1" ]]; then
   "$GO_TOOL" test -count=1 ./internal/sap

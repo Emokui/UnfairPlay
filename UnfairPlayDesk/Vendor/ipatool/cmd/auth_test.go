@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -114,6 +115,7 @@ var _ = Describe("Login command", func() {
 		var result map[string]interface{}
 		Expect(json.Unmarshal([]byte(lines[len(lines)-1]), &result)).To(Succeed())
 		Expect(result["storeFront"]).To(Equal("143462-1,32"))
+		Expect(result["storeFrontCountry"]).To(Equal("JP"))
 		Expect(result["email"]).To(Equal("test@example.com"))
 		Expect(output.String()).NotTo(ContainSubstring("stored-secret"))
 		Expect(output.String()).NotTo(ContainSubstring("stored-token"))
@@ -158,19 +160,152 @@ var _ = Describe("Login command", func() {
 		Entry("reads a phone number without requiring a terminal", "+91 91234-56789\n", "+91 91234-56789", ""),
 		Entry("reports input errors", "", "", "failed to read Apple ID: failed to read input: EOF"),
 	)
+
+	Describe("2FA code handling", func() {
+		setupPromptStreams := func(input string) *os.File {
+			dir := GinkgoT().TempDir()
+			inputPath := filepath.Join(dir, "stdin")
+			Expect(os.WriteFile(inputPath, []byte(input), 0o600)).To(Succeed())
+
+			stdin, err := os.Open(inputPath)
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(stdin.Close)
+
+			stderr, err := os.Create(filepath.Join(dir, "stderr"))
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(stderr.Close)
+
+			previousStdin, previousStderr := os.Stdin, os.Stderr
+			os.Stdin, os.Stderr = stdin, stderr
+			DeferCleanup(func() { os.Stdin, os.Stderr = previousStdin, previousStderr })
+
+			return stderr
+		}
+
+		It("allows three 2FA code attempts interactively after a challenge", func() {
+			stderr := setupPromptStreams("111111\n222222\n333333\n")
+			store.loginErrors = []error{
+				appstore.ErrAuthCodeRequired,
+				appstore.ErrVerificationRejected,
+				appstore.ErrInvalidCredentials,
+				nil,
+			}
+
+			cmd := loginCmd()
+			ctx := context.WithValue(context.Background(), interactiveKey, true)
+			cmd.SetContext(ctx)
+			cmd.SetArgs([]string{"--email", "user@example.com", "--password", "secret"})
+			cmd.SilenceErrors = true
+			cmd.SilenceUsage = true
+
+			Expect(cmd.Execute()).To(Succeed())
+			Expect(store.loginCalls).To(Equal(4))
+			Expect(store.inputs).To(Equal([]appstore.LoginInput{
+				{Context: ctx, Email: "user@example.com", Password: "secret", AuthCode: ""},
+				{Context: ctx, Email: "user@example.com", Password: "secret", AuthCode: "111111"},
+				{Context: ctx, Email: "user@example.com", Password: "secret", AuthCode: "222222"},
+				{Context: ctx, Email: "user@example.com", Password: "secret", AuthCode: "333333"},
+			}))
+
+			prompt, err := os.ReadFile(stderr.Name())
+			Expect(err).NotTo(HaveOccurred())
+			Expect(string(prompt)).To(Equal("enter 2FA code: invalid 2FA code, please try again: invalid 2FA code, please try again: "))
+		})
+
+		It("stops after three failed 2FA code entries", func() {
+			stderr := setupPromptStreams("111111\n222222\n333333\n444444\n")
+			store.loginErrors = []error{
+				appstore.ErrAuthCodeRequired,
+				appstore.ErrInvalidAuthCode,
+				appstore.ErrVerificationRejected,
+				appstore.ErrVerificationRejected,
+			}
+
+			cmd := loginCmd()
+			cmd.SetContext(context.WithValue(context.Background(), interactiveKey, true))
+			cmd.SetArgs([]string{"--email", "user@example.com", "--password", "secret"})
+			cmd.SilenceErrors = true
+			cmd.SilenceUsage = true
+
+			err := cmd.Execute()
+			Expect(errors.Is(err, appstore.ErrVerificationRejected)).To(BeTrue())
+			Expect(store.loginCalls).To(Equal(4))
+
+			prompt, readErr := os.ReadFile(stderr.Name())
+			Expect(readErr).NotTo(HaveOccurred())
+			Expect(string(prompt)).To(Equal("enter 2FA code: invalid 2FA code, please try again: invalid 2FA code, please try again: "))
+		})
+
+		It("re-prompts interactively when a supplied --auth-code is invalid", func() {
+			stderr := setupPromptStreams("222222\n333333\n")
+			store.loginErrors = []error{
+				appstore.ErrInvalidAuthCode,
+				appstore.ErrInvalidAuthCode,
+				nil,
+			}
+
+			cmd := loginCmd()
+			ctx := context.WithValue(context.Background(), interactiveKey, true)
+			cmd.SetContext(ctx)
+			cmd.SetArgs([]string{"--email", "user@example.com", "--password", "secret", "--auth-code", "111111"})
+			cmd.SilenceErrors = true
+			cmd.SilenceUsage = true
+
+			Expect(cmd.Execute()).To(Succeed())
+			Expect(store.loginCalls).To(Equal(3))
+			Expect(store.inputs).To(Equal([]appstore.LoginInput{
+				{Context: ctx, Email: "user@example.com", Password: "secret", AuthCode: "111111"},
+				{Context: ctx, Email: "user@example.com", Password: "secret", AuthCode: "222222"},
+				{Context: ctx, Email: "user@example.com", Password: "secret", AuthCode: "333333"},
+			}))
+
+			prompt, err := os.ReadFile(stderr.Name())
+			Expect(err).NotTo(HaveOccurred())
+			Expect(string(prompt)).To(Equal("invalid 2FA code, please try again: invalid 2FA code, please try again: "))
+		})
+
+		DescribeTable("does not re-prompt for a 2FA code on invalid credentials before a challenge", func(args []string) {
+			stderr := setupPromptStreams("123456\n")
+			store.loginErrors = []error{appstore.ErrInvalidCredentials}
+
+			cmd := loginCmd()
+			cmd.SetContext(context.WithValue(context.Background(), interactiveKey, true))
+			cmd.SetArgs(args)
+			cmd.SilenceErrors = true
+			cmd.SilenceUsage = true
+
+			err := cmd.Execute()
+			Expect(errors.Is(err, appstore.ErrInvalidCredentials)).To(BeTrue())
+			Expect(store.loginCalls).To(Equal(1))
+
+			prompt, readErr := os.ReadFile(stderr.Name())
+			Expect(readErr).NotTo(HaveOccurred())
+			Expect(string(prompt)).To(BeEmpty())
+		},
+			Entry("without auth code", []string{"--email", "user@example.com", "--password", "wrong"}),
+			Entry("with supplied auth code", []string{"--email", "user@example.com", "--password", "wrong", "--auth-code", "111111"}),
+		)
+	})
 })
 
 type fakeLoginAppStore struct {
 	account appstore.Account
 	appstore.AppStore
-	input      appstore.LoginInput
-	loginCalls int
-	firstError error
+	input       appstore.LoginInput
+	inputs      []appstore.LoginInput
+	loginCalls  int
+	firstError  error
+	loginErrors []error
 }
 
 func (f *fakeLoginAppStore) Login(input appstore.LoginInput) (appstore.LoginOutput, error) {
 	f.input = input
+	f.inputs = append(f.inputs, input)
+	call := f.loginCalls
 	f.loginCalls++
+	if call < len(f.loginErrors) && f.loginErrors[call] != nil {
+		return appstore.LoginOutput{}, f.loginErrors[call]
+	}
 	if f.loginCalls == 1 && f.firstError != nil {
 		return appstore.LoginOutput{}, f.firstError
 	}

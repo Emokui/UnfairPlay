@@ -250,3 +250,57 @@ func TestSessionInterruptedMigrationCleanup(t *testing.T) {
 		t.Fatal("legacy cleanup incomplete")
 	}
 }
+
+func TestSessionAtomicUpdatePreservesConcurrentFieldWrites(t *testing.T) {
+	legacy := newSessionTestKeychain()
+	directory := t.TempDir()
+	sessionA := NewSession(context.Background(), directory, "account-a", legacy)
+	sessionB := NewSession(context.Background(), directory, "account-a", legacy)
+
+	if err := sessionA.Set("account", []byte(`{"dsid":"123","token":"old-token","storeFront":"143441"}`)); err != nil {
+		t.Fatal(err)
+	}
+
+	enteredUpdate := make(chan struct{})
+	releaseUpdate := make(chan struct{})
+	updateDone := make(chan error, 1)
+
+	updater, ok := sessionA.(AtomicUpdater)
+	if !ok {
+		t.Fatal("session must implement AtomicUpdater")
+	}
+
+	go func() {
+		updateDone <- updater.Update("account", func(current []byte) ([]byte, error) {
+			close(enteredUpdate)
+			<-releaseUpdate
+			return bytes.Replace(current, []byte(`"storeFront":"143441"`), []byte(`"storeFront":"143462"`), 1), nil
+		})
+	}()
+
+	<-enteredUpdate
+	setDone := make(chan error, 1)
+	go func() {
+		// Another process refreshing the token blocks on .session.lock until Update commits,
+		// or if Set ran first, Update sees the fresh token inside its single lock hold.
+		setDone <- sessionB.(AtomicUpdater).Update("account", func(current []byte) ([]byte, error) {
+			return bytes.Replace(current, []byte(`"token":"old-token"`), []byte(`"token":"fresh-token"`), 1), nil
+		})
+	}()
+
+	close(releaseUpdate)
+	if err := <-updateDone; err != nil {
+		t.Fatalf("atomic storefront update failed: %v", err)
+	}
+	if err := <-setDone; err != nil {
+		t.Fatalf("atomic token update failed: %v", err)
+	}
+
+	finalValue, err := sessionA.Get("account")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(finalValue, []byte(`"token":"fresh-token"`)) || !bytes.Contains(finalValue, []byte(`"storeFront":"143462"`)) {
+		t.Fatalf("lost concurrent update: %s", finalValue)
+	}
+}

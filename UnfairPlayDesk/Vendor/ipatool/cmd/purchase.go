@@ -44,6 +44,7 @@ func purchaseCmdWithAppStore(appStore func() appstore.AppStore) *cobra.Command {
 			acc := infoResult.Account
 			var lastErr error
 			refreshed := false
+			storefrontUpdated := false
 			interactive := isInteractive(cmd.Context())
 			stage := newStageReporter()
 
@@ -57,7 +58,7 @@ func purchaseCmdWithAppStore(appStore func() appstore.AppStore) *cobra.Command {
 					}
 
 					acc = loginResult.Account
-					emitRefreshedSession(acc)
+					emitRefreshedSession(store, acc)
 				}
 
 				app := appstore.App{ID: appID}
@@ -74,12 +75,19 @@ func purchaseCmdWithAppStore(appStore func() appstore.AppStore) *cobra.Command {
 					app = lookupResult.App
 				}
 
+				var correctedStoreFront string
 				err = store.Purchase(appstore.PurchaseInput{
-					Context:  cmd.Context(),
-					Account:  acc,
-					App:      app,
-					Platform: platform,
+					Context:             cmd.Context(),
+					Account:             acc,
+					App:                 app,
+					Platform:            platform,
+					CorrectedStoreFront: &correctedStoreFront,
 				})
+				if correctedStoreFront != "" && correctedStoreFront != acc.StoreFront {
+					acc.StoreFront = correctedStoreFront
+					storefrontUpdated = true
+					emitRefreshedSession(store, acc)
+				}
 				if err != nil && !errors.Is(err, appstore.ErrLicenseAlreadyExists) {
 					return err
 				}
@@ -87,8 +95,8 @@ func purchaseCmdWithAppStore(appStore func() appstore.AppStore) *cobra.Command {
 				event := dependencies.Logger.Log().
 					Bool("alreadyOwned", errors.Is(err, appstore.ErrLicenseAlreadyExists)).
 					Bool("success", true)
-				if refreshed {
-					event = event.Str("email", acc.Email).Str("storeFront", acc.StoreFront)
+				if refreshed || storefrontUpdated {
+					event = logAccountSessionFields(event, store, acc)
 				}
 				event.Send()
 

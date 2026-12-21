@@ -61,7 +61,7 @@ func listPurchasesCmd() *cobra.Command {
 					}
 
 					acc = loginResult.Account
-					emitRefreshedSession(acc)
+					emitRefreshedSession(store, acc)
 				}
 
 				output, err := store.OwnedApps(appstore.OwnedAppsInput{

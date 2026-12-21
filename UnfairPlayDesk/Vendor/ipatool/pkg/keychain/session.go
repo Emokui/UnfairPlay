@@ -42,6 +42,12 @@ type session struct {
 	revoked    bool
 }
 
+// AtomicUpdater mutates an existing value under a single exclusive session lock
+// so concurrent CLI processes cannot overwrite newer credential fields.
+type AtomicUpdater interface {
+	Update(key string, update func([]byte) ([]byte, error)) error
+}
+
 // NewSession opens credentials lazily. Only the fixed encryption key remains in
 // the keychain. Each operation reloads the encrypted file under a process lock,
 // so independent CLI processes cannot overwrite one another's token updates.
@@ -87,6 +93,28 @@ func (s *session) Set(key string, value []byte) error {
 			return nil
 		}
 		data.Values[key] = value
+		return s.save(data)
+	})
+}
+
+func (s *session) Update(key string, update func([]byte) ([]byte, error)) error {
+	return s.locked(func() error {
+		data, err := s.load(false)
+		if err != nil {
+			return err
+		}
+		current, found := data.Values[key]
+		if !found {
+			return keyring.ErrKeyNotFound
+		}
+		next, err := update(bytes.Clone(current))
+		if err != nil {
+			return err
+		}
+		if bytes.Equal(current, next) {
+			return nil
+		}
+		data.Values[key] = bytes.Clone(next)
 		return s.save(data)
 	})
 }

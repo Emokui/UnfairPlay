@@ -9,6 +9,7 @@ struct Profile: Codable, Identifiable, Hashable {
     var requestedAppleID: String?
     var deletionPending: Bool?
     var storeFront: String?
+    var storeFrontCountry: String?
     var loginCleared: Bool?
 }
 
@@ -55,6 +56,9 @@ final class Store: ObservableObject {
                 snapshot = try Data(contentsOf: registry)
                 profiles = try JSONDecoder().decode([Profile].self, from: snapshot!)
                 guard Set(profiles.map(\.id)).count == profiles.count else { throw DeskError("账户配置包含重复标识，已锁定配置写入。") }
+                for profile in profiles {
+                    StorefrontRegions.registerDynamic(storeFront: profile.storeFront, countryCode: profile.storeFrontCountry)
+                }
             }
             storageReady = true
             if let saved = UserDefaults.standard.string(forKey: "selectedAccountProfile"), let id = UUID(uuidString: saved), profiles.contains(where: { $0.id == id }) { selected = id }
@@ -98,7 +102,7 @@ final class Store: ObservableObject {
             selected = profile.id; return profile
         } catch { self.error = error.localizedDescription; return nil }
     }
-    func bindIdentity(_ id: UUID, email: String, storeFront: String? = nil) throws {
+    func bindIdentity(_ id: UUID, email: String, storeFront: String? = nil, storeFrontCountry: String? = nil) throws {
         guard let index = profiles.firstIndex(where: { $0.id == id }) else { throw DeskError("账户档案不存在。") }
         let canonical = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !canonical.isEmpty else { throw DeskError("未能读取真实 Apple 账户身份。") }
@@ -111,14 +115,25 @@ final class Store: ObservableObject {
         profiles[index].appleID = canonical
         profiles[index].requestedAppleID = nil
         profiles[index].loginCleared = false
-        if let storeFront { profiles[index].storeFront = storeFront }
+        if let storeFront {
+            profiles[index].storeFront = storeFront
+            if let validCountry = StorefrontRegions.validCountryCode(storeFrontCountry) {
+                StorefrontRegions.registerDynamic(storeFront: storeFront, countryCode: validCountry)
+                profiles[index].storeFrontCountry = validCountry
+            } else {
+                profiles[index].storeFrontCountry = StorefrontRegions.country(forStoreFront: storeFront)
+            }
+        } else if let validCountry = StorefrontRegions.validCountryCode(storeFrontCountry), let existingSF = profiles[index].storeFront {
+            StorefrontRegions.registerDynamic(storeFront: existingSF, countryCode: validCountry)
+            profiles[index].storeFrontCountry = validCountry
+        }
         guard profiles[index] != previous else { return }
         do { try save() } catch { profiles[index] = previous; throw error }
     }
     @discardableResult
     func bindRefreshedSession(_ id: UUID, in output: String) throws -> Bool {
         guard let refreshed = Core.refreshedSession(in: output) else { return false }
-        try bindIdentity(id, email: refreshed.email, storeFront: refreshed.storeFront)
+        try bindIdentity(id, email: refreshed.email, storeFront: refreshed.storeFront, storeFrontCountry: refreshed.storeFrontCountry)
         return true
     }
     func markLoginCleared(_ id: UUID) throws {
@@ -126,6 +141,7 @@ final class Store: ObservableObject {
         let previous = profiles[index]
         profiles[index].loginCleared = true
         profiles[index].storeFront = nil
+        profiles[index].storeFrontCountry = nil
         do { try save() } catch { profiles[index] = previous; throw error }
     }
     func rename(_ id: UUID, to rawName: String) throws {

@@ -3,12 +3,15 @@ import Combine
 import Darwin
 
 enum InputPrompt: Hashable {
-    case account, password, verification, verificationChoice, passphrase
+    case account, password, verification, verificationRetry, verificationChoice, passphrase
+
+    var isVerification: Bool { self == .verification || self == .verificationRetry }
 
     static func match(_ line: String) -> Self? {
         let text = line.trimmingCharacters(in: .whitespaces).lowercased()
         if text.hasSuffix("enter apple id (email address or phone number):") { return .account }
         if text.hasSuffix("password:") { return .password }
+        if text.hasSuffix("invalid 2fa code, please try again:") { return .verificationRetry }
         if text.hasSuffix("enter 2fa code:") { return .verification }
         if text.hasSuffix("if you received a code, enter it or leave blank:") { return .verificationChoice }
         if text.contains("enter passphrase to unlock") && text.hasSuffix(":") { return .passphrase }
@@ -20,6 +23,7 @@ enum InputPrompt: Hashable {
         case .account: "Apple ID"
         case .password: "Apple 账户密码"
         case .verification: "双重认证验证码"
+        case .verificationRetry: "验证码无效，请重新输入"
         case .verificationChoice: "登录未确认"
         case .passphrase: "凭据库解锁口令"
         }
@@ -56,6 +60,8 @@ final class Runner: ObservableObject {
     @Published var log = "操作结果会显示在这里。"
     @Published var title = "就绪"
     @Published private(set) var inputPrompt: InputPrompt?
+    @Published private(set) var promptSequence = 0
+    private(set) var lastReplyAt: Date = .distantPast
     var canReply: Bool { inputPrompt != nil }
     @Published var hint: String?
     @Published var progress: Double?
@@ -352,9 +358,16 @@ final class Runner: ObservableObject {
         let prompt = InputPrompt.match(currentLine)
         if currentLine != submittedPromptLine || clean.contains("\n") || clean.contains("\r") { submittedPromptLine = nil }
         let next = busy && !privileged && !cancelled && master >= 0 && submittedPromptLine == nil ? prompt : nil
-        if inputPrompt != next { inputPrompt = next }
+        if inputPrompt != next {
+            if next != nil { promptSequence += 1 }
+            inputPrompt = next
+        }
         if let prompt, submittedPromptLine == nil {
-            title = prompt == .verificationChoice ? "等待确认登录" : "等待输入" + prompt.title
+            switch prompt {
+            case .verificationChoice: title = "等待确认登录"
+            case .verificationRetry: title = "验证码无效，等待重新输入"
+            default: title = "等待输入" + prompt.title
+            }
         }
         if clean.contains("%"), !receivedCounters, !awaitingResume,
            let range = textProgress.range(of: #"(?m)(?:^|[\r\n])[ \t]*(?:(?:downloading|下载中)[ \t]+)?[0-9]{1,3}%"#,
@@ -372,9 +385,10 @@ final class Runner: ObservableObject {
         let written = data.withUnsafeBytes { write(master, $0.baseAddress, $0.count) }
         guard written == data.count else { stop(); return }
         submittedPromptLine = currentLine
+        lastReplyAt = Date()
         inputPrompt = nil
         switch prompt {
-        case .verification, .verificationChoice: recordStage("正在提交 Apple 验证信息")
+        case .verification, .verificationRetry, .verificationChoice: recordStage("正在提交 Apple 验证信息")
         case .password: recordStage("正在验证 Apple 账户")
         case .account: recordStage("正在提交 Apple ID")
         case .passphrase: recordStage("正在解锁凭据库")

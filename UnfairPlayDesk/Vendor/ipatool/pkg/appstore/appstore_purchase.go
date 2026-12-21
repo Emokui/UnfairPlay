@@ -7,21 +7,24 @@ import (
 	gohttp "net/http"
 	"strings"
 
+	"github.com/majd/ipatool/v2/internal/store/terms"
 	"github.com/majd/ipatool/v2/pkg/http"
 )
 
 var (
-	ErrPasswordTokenExpired   = errors.New("password token is expired")
-	ErrLicenseAlreadyExists   = errors.New("license already exists")
-	ErrSubscriptionRequired   = errors.New("subscription required")
-	ErrTemporarilyUnavailable = errors.New("item is temporarily unavailable")
+	ErrPasswordTokenExpired    = errors.New("password token is expired")
+	ErrLicenseAlreadyExists    = errors.New("license already exists")
+	ErrSubscriptionRequired    = errors.New("subscription required")
+	ErrTemporarilyUnavailable  = errors.New("item is temporarily unavailable")
+	ErrTermsAcceptanceRequired = errors.New("apple requires accepting updated App Store terms and conditions")
 )
 
 type PurchaseInput struct {
-	Context  context.Context
-	Account  Account
-	App      App
-	Platform Platform
+	Context             context.Context
+	Account             Account
+	App                 App
+	Platform            Platform
+	CorrectedStoreFront *string
 }
 
 func (t *appstore) Purchase(input PurchaseInput) error {
@@ -36,10 +39,10 @@ func (t *appstore) Purchase(input PurchaseInput) error {
 		return errors.New("purchasing paid apps is not supported")
 	}
 
-	err = t.purchaseWithParams(input.Context, input.Account, input.App, guid, PricingParameterAppStore)
+	err = t.purchaseWithParams(input.Context, &input.Account, input.App, guid, PricingParameterAppStore, input.CorrectedStoreFront)
 	if err != nil {
 		if input.Platform != PlatformMacOS && err == ErrTemporarilyUnavailable {
-			err = t.purchaseWithParams(input.Context, input.Account, input.App, guid, PricingParameterAppleArcade)
+			err = t.purchaseWithParams(input.Context, &input.Account, input.App, guid, PricingParameterAppleArcade, input.CorrectedStoreFront)
 			if err != nil {
 				return fmt.Errorf("failed to purchase item with param '%s': %w", PricingParameterAppleArcade, err)
 			}
@@ -58,15 +61,65 @@ type purchaseResult struct {
 	CustomerMessage string `plist:"customerMessage,omitempty"`
 	JingleDocType   string `plist:"jingleDocType,omitempty"`
 	Status          int    `plist:"status,omitempty"`
+	Metrics         struct {
+		DialogID string `plist:"dialogId,omitempty"`
+	} `plist:"metrics,omitempty" json:"-"`
+	Dialog loginDialogResult       `plist:"dialog,omitempty" json:"-"`
+	Action loginDialogActionResult `plist:"action,omitempty" json:"-"`
 }
 
-func (t *appstore) purchaseWithParams(ctx context.Context, acc Account, app App, guid string, pricingParameters string) error {
-	req := t.purchaseRequest(acc, app, acc.StoreFront, guid, pricingParameters)
-	req.Context = ctx
-	res, err := t.purchaseClient.Send(req)
+func isTermsAcceptanceFailure(result purchaseResult) bool {
+	if result.JingleDocType == "buyProductFailure" && result.Action.Kind == "Goto" && terms.IsPageURL(result.Action.URL) {
+		return true
+	}
 
-	if err != nil {
-		return fmt.Errorf("request failed: %w", err)
+	if result.Dialog.OKButtonAction.Kind == "Goto" && terms.IsPageURL(result.Dialog.OKButtonAction.URL) {
+		return true
+	}
+
+	return false
+}
+
+func (t *appstore) purchaseWithParams(ctx context.Context, acc *Account, app App, guid string, pricingParameters string, correctedStoreFront *string) error {
+	var (
+		res                 http.Result[purchaseResult]
+		err                 error
+		storefrontRecovered bool
+	)
+
+	for {
+		req := t.purchaseRequest(*acc, app, acc.StoreFront, guid, pricingParameters)
+		req.Context = ctx
+
+		res, err = t.purchaseClient.Send(req)
+		if err != nil {
+			return fmt.Errorf("request failed: %w", err)
+		}
+
+		if res.StatusCode != gohttp.StatusOK {
+			break
+		}
+
+		if storefront := purchaseStorefrontCorrection(res.Data, acc.StoreFront); storefront != "" && !storefrontRecovered {
+			if err := t.saveAccountStorefront(acc.DirectoryServicesID, storefront); err != nil {
+				return fmt.Errorf("failed to correct account storefront: %w", err)
+			}
+
+			acc.StoreFront = storefront
+			if correctedStoreFront != nil {
+				*correctedStoreFront = storefront
+			}
+
+			storefrontRecovered = true
+
+			continue
+		}
+
+		if isTermsAcceptanceFailure(res.Data) {
+			return NewErrorWithMetadata(ErrTermsAcceptanceRequired, res)
+		}
+
+		break
 	}
 
 	if res.Data.FailureType == FailureTypeTemporarilyUnavailable {
