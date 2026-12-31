@@ -266,4 +266,90 @@ func TestPrepareC1F2IPAStripsITunesMetadataAndPreservesMachO(t *testing.T) {
 	if !foundSINF {
 		t.Fatal("output IPA missing converted SINF")
 	}
+
+	// Model-free cross-conversion: c1f2 IPA -> i4 a775 IPA -> 3u c1f2 IPA without any model or credential
+	a775Path := filepath.Join(dir, "App.a775.ipa")
+	a775Res, err := PrepareC1F2IPA(C1F2PrepareOptions{
+		InputPath:     outPath,
+		OutputPath:    a775Path,
+		TargetProfile: "i4",
+	})
+	if err != nil {
+		t.Fatalf("PrepareC1F2IPA c1f2->a775 without model: %v", err)
+	}
+	if !a775Res.Success || a775Res.TargetProfile != "a775" || a775Res.TargetSelector != "a775eea7:00000005" ||
+		len(a775Res.Records) != 1 || a775Res.Records[0].AlreadyTarget || a775Res.Records[0].OriginalSelector != "e3cfae50:00000002" {
+		t.Fatalf("unexpected c1f2->a775 result: %+v", a775Res)
+	}
+
+	// Idempotent a775 -> a775 without model
+	a775IdemPath := filepath.Join(dir, "App-idem.a775.ipa")
+	a775IdemRes, err := PrepareC1F2IPA(C1F2PrepareOptions{
+		InputPath:     a775Path,
+		OutputPath:    a775IdemPath,
+		TargetProfile: "a775",
+	})
+	if err != nil {
+		t.Fatalf("PrepareC1F2IPA a775->a775 idempotent: %v", err)
+	}
+	if len(a775IdemRes.Records) != 1 || !a775IdemRes.Records[0].AlreadyTarget || a775IdemRes.Records[0].AlreadyC1F2 {
+		t.Fatalf("expected AlreadyTarget=true, AlreadyC1F2=false for a775 idempotent run: %+v", a775IdemRes.Records[0])
+	}
+
+	// Direct model -> a775 conversion must match c1f2 -> a775 SINF bytes identically
+	directA775Path := filepath.Join(dir, "App-direct.a775.ipa")
+	directA775Res, err := PrepareC1F2IPA(C1F2PrepareOptions{
+		InputPath:     inPath,
+		OutputPath:    directA775Path,
+		ModelPath:     modelPath,
+		TargetProfile: "a775",
+	})
+	if err != nil || !directA775Res.Success {
+		t.Fatalf("PrepareC1F2IPA direct model->a775: %v", err)
+	}
+
+	readSINF := func(p string) []byte {
+		r, openErr := zip.OpenReader(p)
+		if openErr != nil {
+			t.Fatal(openErr)
+		}
+		defer r.Close()
+		for _, f := range r.File {
+			if f.Name == "Payload/App.app/SC_Info/App.sinf" {
+				b, rErr := zipBytes(f)
+				if rErr != nil {
+					t.Fatal(rErr)
+				}
+				return b
+			}
+		}
+		t.Fatalf("missing SINF in %s", p)
+		return nil
+	}
+	sinfCross := readSINF(a775Path)
+	sinfDirect := readSINF(directA775Path)
+	if !bytes.Equal(sinfCross, sinfDirect) {
+		t.Fatal("c1f2->a775 and model->a775 produced different SINF bytes")
+	}
+	unwrappedA775, err := verifyA775SINF(sinfCross)
+	if err != nil {
+		t.Fatalf("verifyA775SINF: %v", err)
+	}
+	wantKey := [16]byte{0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff}
+	if unwrappedA775.innerKey != wantKey {
+		t.Fatalf("a775 innerKey = %x, want %x", unwrappedA775.innerKey, wantKey)
+	}
+
+	// Cross-convert a775 back to c1f2 without model
+	backToC1F2Path := filepath.Join(dir, "App-back.c1f2.ipa")
+	if _, err := PrepareC1F2IPA(C1F2PrepareOptions{
+		InputPath:     a775Path,
+		OutputPath:    backToC1F2Path,
+		TargetProfile: "3u",
+	}); err != nil {
+		t.Fatalf("PrepareC1F2IPA a775->c1f2 without model: %v", err)
+	}
+	if !bytes.Equal(readSINF(backToC1F2Path), readSINF(outPath)) {
+		t.Fatal("a775->c1f2 round-trip SINF bytes differed from original c1f2 SINF")
+	}
 }

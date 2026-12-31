@@ -34,6 +34,164 @@ func value(dict map[string]any, k string) string {
 	return strings.TrimSpace(v)
 }
 
+// Return only a classification to the UI. Neither the address nor the plist
+// belongs in the subprocess output, logs, or manifest request.
+func accountNotice(f io.ReaderAt, size int64) (notice string) {
+	defer func() {
+		if recover() != nil {
+			notice = "unknown"
+		}
+	}()
+	archive, err := zip.NewReader(f, size)
+	if err != nil {
+		return "unknown"
+	}
+	seen := false
+	for _, entry := range archive.File {
+		if !strings.EqualFold(strings.TrimPrefix(entry.Name, "./"), "iTunesMetadata.plist") {
+			continue
+		}
+		if seen {
+			return "unknown"
+		}
+		seen = true
+		data, err := readPart(entry)
+		if err != nil {
+			return "unknown"
+		}
+		var fields map[string]any
+		if _, err := plist.Unmarshal(data, &fields); err != nil || fields == nil {
+			return "unknown"
+		}
+		risk := classifyAccountFields(fields)
+		if risk != "" {
+			return risk
+		}
+	}
+	return ""
+}
+
+// A file that exceeds the inspection budget requires the same confirmation as
+// unreadable metadata. No field values are copied into the service response.
+func classifyAccountFields(fields map[string]any) string {
+	remaining := 8192
+	var walk func(any, int) string
+	walk = func(value any, depth int) string {
+		remaining--
+		if remaining < 0 || depth > 24 {
+			return "unknown"
+		}
+		risk := ""
+		switch node := value.(type) {
+		case map[string]any:
+			for key, child := range node {
+				norm := canonicalAccountKey(key)
+				if isKnownAccountFieldKey(norm) && hasNonEmptyMetadataValue(child) {
+					return "present"
+				}
+				childRisk := walk(child, depth+1)
+				if childRisk == "present" {
+					return "present"
+				}
+				if childRisk == "" && isAccountContainerKey(norm) && hasNonEmptyMetadataValue(child) {
+					childRisk = "unknown"
+				}
+				risk = mergePrivacyRisk(risk, childRisk)
+			}
+		case []any:
+			for _, child := range node {
+				childRisk := walk(child, depth+1)
+				if childRisk == "present" {
+					return "present"
+				}
+				risk = mergePrivacyRisk(risk, childRisk)
+			}
+		}
+		return risk
+	}
+	return walk(fields, 0)
+}
+
+func canonicalAccountKey(key string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(key) {
+		switch r {
+		case ' ', '\t', '\n', '\r', '-', '_', '.':
+			continue
+		default:
+			if r >= 'A' && r <= 'Z' {
+				r += 'a' - 'A'
+			}
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func isKnownAccountFieldKey(norm string) bool {
+	switch norm {
+	case "appleid", "appleidemail", "appleaccount",
+		"username", "accountname", "accountid",
+		"email", "emailaddress", "useremail", "accountemail", "owneremail", "purchaseremail",
+		"purchaserid", "purchasername", "buyerid", "buyername",
+		"ownerid", "ownername", "downloaderid", "downloadername",
+		"dsid", "dspersonid", "altdsid", "alternatedsid", "personid", "userid",
+		"paidaccount", "familyid":
+		return true
+	default:
+		return false
+	}
+}
+
+func isAccountContainerKey(norm string) bool {
+	switch norm {
+	case "accountinfo", "account", "accounts",
+		"userinfo", "purchaser", "purchaserinfo",
+		"ownerinfo", "buyerinfo", "familyinfo",
+		"appleaccountinfo", "storeaccount", "downloadaccount":
+		return true
+	default:
+		return strings.HasPrefix(norm, "accountinfo") || strings.HasSuffix(norm, "accountinfo")
+	}
+}
+
+func hasNonEmptyMetadataValue(value any) bool {
+	switch v := value.(type) {
+	case nil:
+		return false
+	case string:
+		return strings.TrimSpace(v) != ""
+	case []byte:
+		return len(v) > 0
+	case map[string]any:
+		for _, child := range v {
+			if hasNonEmptyMetadataValue(child) {
+				return true
+			}
+		}
+		return false
+	case []any:
+		for _, child := range v {
+			if hasNonEmptyMetadataValue(child) {
+				return true
+			}
+		}
+		return false
+	default:
+		return true
+	}
+}
+
+func mergePrivacyRisk(a, b string) string {
+	if a == "present" || b == "present" {
+		return "present"
+	}
+	if a == "unknown" || b == "unknown" {
+		return "unknown"
+	}
+	return ""
+}
+
 // Quick mode only reads the app's public metadata. Signature validity,
 // account authorization and device eligibility are determined by iOS.
 func inspectPackage(f io.ReaderAt, size int64) (m *metadata, err error) {

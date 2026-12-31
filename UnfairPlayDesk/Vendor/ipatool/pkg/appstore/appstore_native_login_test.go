@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"io"
 	"net/http"
 	"testing"
 
@@ -103,30 +102,25 @@ func TestStoreAMDProofReportsUnprovisionedStateForSessionRefresh(t *testing.T) {
 	}
 }
 
-type roundTripFunc func(*http.Request) (*http.Response, error)
-
-func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
-
 func TestPrepareAuthenticationSkipsStoreAMDForMachineState(t *testing.T) {
 	sentinel := errors.New("intercepted machine provisioning")
 	store := &appstore{
 		anisetteState: []byte(`{"Identifier":"AAECAwQFBgcICQoLDA0ODw==","Provisioning":"bWFjaGluZQ==","RoutingInfo":123,"Kind":"machine"}`),
-		authHTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			if r.URL.Host == "gsa.apple.com" {
-				return &http.Response{
-					StatusCode: http.StatusServiceUnavailable,
-					Body:       io.NopCloser(bytes.NewReader(nil)),
-					Header:     make(http.Header),
-				}, sentinel
-			}
-			return nil, errors.New("unexpected host: " + r.URL.Host)
-		})},
+		authHTTP:      &http.Client{},
 	}
 
 	var stages []string
 	store.authenticationProgress = func(msg string) { stages = append(stages, msg) }
 
-	_, _, usedStoreAMD, err := store.prepareAuthentication(context.Background(), "https://auth.itunes.apple.com/auth/v1/native/fast", []byte{0, 0x11, 0x22, 0x33, 0x44, 0x55})
+	// Stub before the asset loader. Mocking the HTTP client alone still downloads
+	// the runtime on a clean machine.
+	headers := func(ctx context.Context, client *http.Client, state []byte) (http.Header, []byte, error) {
+		if ctx.Err() != nil || client != store.authHTTP || !bytes.Equal(state, store.anisetteState) {
+			t.Fatal("unexpected direct header arguments")
+		}
+		return nil, nil, sentinel
+	}
+	_, _, usedStoreAMD, err := store.prepareAuthenticationWith(context.Background(), "https://auth.itunes.apple.com/auth/v1/native/fast", []byte{0, 0x11, 0x22, 0x33, 0x44, 0x55}, headers)
 	if !errors.Is(err, sentinel) || usedStoreAMD {
 		t.Fatalf("expected direct AnisetteHeaders path hitting sentinel, got usedStoreAMD=%v err=%v", usedStoreAMD, err)
 	}

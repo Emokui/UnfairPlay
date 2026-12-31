@@ -59,8 +59,9 @@ func newLogger(format OutputFormat, verbose bool) log.Logger {
 
 type sessionCookieJar struct {
 	*cookiejar.Jar
-	mu    sync.Mutex
-	dirty bool
+	mu           sync.Mutex
+	dirty        bool
+	pendingLogin bool
 }
 
 type transientCookieJar struct {
@@ -111,7 +112,7 @@ func (j *sessionCookieJar) SetCookies(url *url.URL, cookies []*stdhttp.Cookie) {
 func (j *sessionCookieJar) Save() error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if !j.dirty {
+	if j.pendingLogin || !j.dirty {
 		return nil
 	}
 	if err := j.Jar.Save(); err != nil {

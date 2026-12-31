@@ -46,7 +46,12 @@ struct ComponentStatus {
     }
 }
 
+@MainActor
 final class Runner: ObservableObject {
+    struct LoginBinding {
+        let prepare: @MainActor (Core.SessionRefresh) throws -> Void
+        let finish: @MainActor (Core.SessionRefresh, Bool, Bool) throws -> Void
+    }
     private struct BatchFailureSnapshot {
         var diagnostic: TaskDiagnostic
         var output: String
@@ -54,7 +59,7 @@ final class Runner: ObservableObject {
         var secrets: [String]
     }
 
-    static var active: [UUID: Runner] = [:]
+    private(set) static var active: [UUID: Runner] = [:]
     let id = UUID()
     @Published var busy = false
     @Published var log = "操作结果会显示在这里。"
@@ -141,6 +146,12 @@ final class Runner: ObservableObject {
     }
     @Published var currentLine = ""
     var output = ""
+    private(set) var sessionRefresh: Core.SessionRefresh?
+    private var bindLogin: LoginBinding?
+    private var proposedLogin: Core.SessionRefresh?
+    private var sessionCommitted = false
+    private(set) var loginBindingError: String?
+    private(set) var confirmedLogin: String?
     private var diagnostic: TaskDiagnostic?
     private var diagnosticSecrets: [String] = []
     private var diagnosticPhase = ""
@@ -149,7 +160,7 @@ final class Runner: ObservableObject {
     private var sessionKeyChannel: SessionKeyChannel?
     var master: Int32 = -1
     var outputHandle: FileHandle?
-    var finished: ((Bool) -> Void)?
+    var finished: (@MainActor (Bool) -> Void)?
     var cancelled = false
     var privileged = false
     var saving = false
@@ -161,8 +172,8 @@ final class Runner: ObservableObject {
     private var submittedPromptLine: String?
     private var generation = UUID()
     private var progressBuffer = ""
-    private let verify: () async throws -> Void
-    init(verify: @escaping () async throws -> Void = { try await Core.bundleVerification.value }) { self.verify = verify }
+    private let verify: @MainActor () async throws -> Void
+    init(verify: @escaping @MainActor () async throws -> Void = { try await Core.bundleVerification.value }) { self.verify = verify }
     var worker: URL {
         #if DESK_TESTING
         return URL(fileURLWithPath: ProcessInfo.processInfo.environment["DESK_WORKER"]!)
@@ -179,7 +190,9 @@ final class Runner: ObservableObject {
         sessionAccount: UUID? = nil,
         deletingSession: Bool = false,
         batchID: UUID? = nil,
-        done: ((Bool) -> Void)? = nil
+        privateNames: [String] = [],
+        bindLogin: LoginBinding? = nil,
+        done: (@MainActor (Bool) -> Void)? = nil
     ) {
         if let batchID {
             guard self.batchID == batchID, !saving, process == nil, !cancelled else { done?(false); return }
@@ -188,8 +201,15 @@ final class Runner: ObservableObject {
             batchFailure = nil
         }
         generation = UUID()
+        sessionRefresh = nil
+        self.bindLogin = bindLogin
+        proposedLogin = nil
+        sessionCommitted = false
+        loginBindingError = nil
+        confirmedLogin = nil
         diagnostic = TaskDiagnostic(title: title, tool: url.lastPathComponent)
-        diagnosticSecrets = []
+        let names = privateNames.filter { !$0.isEmpty }
+        diagnosticSecrets = batchID == nil ? names : Array(Set(diagnosticSecrets + names))
         diagnosticPhase = ""
         componentFraction = nil; componentSteps = nil; downloadSize = nil
         componentsReady = false; awaitingResume = false; receivedCounters = false
@@ -234,45 +254,43 @@ final class Runner: ObservableObject {
         let reader = FileHandle(fileDescriptor: primary, closeOnDealloc: true)
         master = primary; outputHandle = reader
         task.standardInput = channel?.child ?? slave; task.standardOutput = slave; task.standardError = slave
+        // Serialize nonblocking reads with the final drain. Every accepted chunk is
+        // queued on the main actor before completion, even when the child exits immediately.
+        let descriptor = primary
+        let outputQueue = DispatchQueue(label: "local.unfairplay.desk.terminal")
         reader.readabilityHandler = { [weak self] handle in
-            var bytes = [UInt8](repeating: 0, count: 8192)
-            let count = read(primary, &bytes, bytes.count)
-            if count > 0 {
+            let eof = outputQueue.sync { [weak self] in
+                var bytes = [UInt8](repeating: 0, count: 8192)
+                let count = read(descriptor, &bytes, bytes.count)
+                guard count > 0 else { return count == 0 || errno == EIO }
                 let data = Data(bytes.prefix(count))
-                DispatchQueue.main.async { if self?.generation == token { self?.receive(data) } }
-            } else if count == 0 || errno == EIO { handle.readabilityHandler = nil }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.generation == token, self.outputHandle === handle else { return }
+                    self.receive(data)
+                }
+                return false
+            }
+            if eof { handle.readabilityHandler = nil }
         }
         task.terminationHandler = { [weak self] process in
             channel?.cancel()
             reader.readabilityHandler = nil
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                guard let self else { return }
-                _ = fcntl(primary, F_SETFL, O_NONBLOCK)
+            outputQueue.async { [weak self] in
                 var bytes = [UInt8](repeating: 0, count: 8192)
                 while true {
-                    let count = read(primary, &bytes, bytes.count)
+                    let count = read(descriptor, &bytes, bytes.count)
+                    if count < 0 && errno == EINTR { continue }
                     if count <= 0 { break }
-                    self.receive(Data(bytes.prefix(count)))
+                    let data = Data(bytes.prefix(count))
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.generation == token, self.outputHandle === reader else { return }
+                        self.receive(data)
+                    }
                 }
-                if !self.pendingBytes.isEmpty { self.append(String(decoding: self.pendingBytes, as: UTF8.self)); self.pendingBytes = Data() }
-                let ok = process.terminationStatus == 0 && !self.cancelled
-                self.diagnostic?.finish(self.cancelled ? "已取消" : ok ? "成功" : "失败",
-                                        exitStatus: process.terminationStatus, signalled: process.terminationReason == .uncaughtSignal)
-                if ok && self.holdsCompletion { self.diagnostic?.resume() }
-                self.updateCompletionState()
-                self.inputPrompt = nil; self.master = -1
-                self.outputHandle = nil; self.process = nil; self.sessionKeyChannel = nil
-                self.title = self.cancelled ? "操作已取消" : ok ? "操作完成" : "操作失败"
-                self.hint = ok || self.cancelled ? nil : Core.errorHint(self.output, privileged: self.privileged)
-                self.downloadSize = nil; self.componentFraction = nil
-                self.awaitingResume = false
-                if ok && self.holdsCompletion {
-                    self.progress = nil
-                    self.title = "正在完成任务"
-                } else if ok { self.progress = 1 }
-                else if !self.cancelled { self.captureBatchFailure(itemTitle: itemTitle) }
-                let callback = self.finished; self.finished = nil
-                callback?(ok)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.generation == token, self.process === process else { return }
+                    self.finishProcess(process, tool: url, itemTitle: itemTitle)
+                }
             }
         }
         do {
@@ -287,6 +305,43 @@ final class Runner: ObservableObject {
             outputHandle = nil; master = -1; failLaunch(error.localizedDescription, itemTitle: itemTitle)
         }
     }
+
+    private func finishProcess(_ process: Process, tool url: URL, itemTitle: String) {
+        if !pendingBytes.isEmpty { append(String(decoding: pendingBytes, as: UTF8.self)); pendingBytes = Data() }
+        var ok = process.terminationStatus == 0 && !cancelled
+        if let event = proposedLogin, let binding = bindLogin {
+            let complete = ok && sessionCommitted && Core.email(in: output) == event.email
+            do {
+                try binding.finish(event, sessionCommitted, complete)
+                if complete { confirmedLogin = event.email }
+            } catch {
+                loginBindingError = error.localizedDescription
+            }
+            ok = complete && loginBindingError == nil
+            proposedLogin = nil
+        } else if bindLogin != nil {
+            ok = false
+        }
+        diagnostic?.finish(cancelled ? "已取消" : ok ? "成功" : "失败",
+                           exitStatus: process.terminationStatus, signalled: process.terminationReason == .uncaughtSignal)
+        if ok && holdsCompletion { diagnostic?.resume() }
+        updateCompletionState()
+        inputPrompt = nil; master = -1
+        outputHandle = nil; self.process = nil; sessionKeyChannel = nil
+        let cancelledTitle = url.lastPathComponent == "ios-sync" ? "已停止设备任务，请在设备上核对结果" : "操作已取消"
+        title = cancelled ? cancelledTitle : ok ? "操作完成" : "操作失败"
+        hint = ok || cancelled ? nil : Core.errorHint(output, privileged: privileged)
+        downloadSize = nil; componentFraction = nil
+        awaitingResume = false
+        if ok && holdsCompletion {
+            progress = nil
+            title = "正在完成任务"
+        } else if ok { progress = 1 }
+        else if !cancelled { captureBatchFailure(itemTitle: itemTitle) }
+        let callback = finished; finished = nil
+        callback?(ok)
+    }
+
     func failLaunch(_ reason: String, itemTitle: String? = nil) {
         diagnostic?.finish("启动失败")
         log = reason; output = reason; title = "启动失败"; hint = reason; inputPrompt = nil
@@ -295,6 +350,7 @@ final class Runner: ObservableObject {
         let callback = finished; finished = nil; callback?(false)
     }
     private func updateCompletionState() {
+        bindLogin = nil
         saving = holdsCompletion
         busy = holdsCompletion || batchID != nil
         if !busy { Runner.active.removeValue(forKey: id) }
@@ -310,6 +366,26 @@ final class Runner: ObservableObject {
         }
         append(String(decoding: pendingBytes, as: UTF8.self)); pendingBytes = Data()
     }
+    // Called on the main queue while the child holds new credentials in memory.
+    // Only a successful identity check and registry write can release the commit.
+    private func confirmLogin(_ event: [String: Any], challenge: String) {
+        guard let bindLogin, proposedLogin == nil, loginBindingError == nil, master >= 0, !cancelled else { return }
+        var answer = "reject"
+        do {
+            guard (16...128).contains(challenge.utf8.count),
+                  challenge.utf8.allSatisfy({ (65...90).contains($0) || (50...55).contains($0) }),
+                  let email = (event["email"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  !email.isEmpty else { throw DeskError("未能验证登录账户身份。") }
+            let proposed: Core.SessionRefresh = (email, event["storeFront"] as? String, event["storeFrontCountry"] as? String)
+            try bindLogin.prepare(proposed)
+            proposedLogin = proposed
+            answer = "commit-" + challenge
+        } catch {
+            loginBindingError = error.localizedDescription
+        }
+        let data = Data((answer + "\n").utf8)
+        if data.withUnsafeBytes({ write(master, $0.baseAddress, $0.count) }) != data.count { stop() }
+    }
     func append(_ chunk: String) {
         let clean = chunk.replacingOccurrences(of: "\u{1B}\\[[0-9;]*[a-zA-Z]", with: "", options: .regularExpression)
         // Include a partial progress line split between two pipe reads.
@@ -318,10 +394,22 @@ final class Runner: ObservableObject {
         while let end = progressBuffer.firstIndex(where: { $0 == "\n" || $0 == "\r\n" }) {
             let line = String(progressBuffer[..<end])
             progressBuffer.removeSubrange(...end)
-            if let start = line.firstIndex(of: "{"),
+            // Session changes are task state, independent of the bounded display log.
+            if line.contains("sessionRefreshed"), let event = Core.refreshedSession(in: line) {
+                sessionRefresh = event
+            }
+            guard let start = line.firstIndex(of: "{"),
                let data = String(line[start...]).trimmingCharacters(in: .whitespacesAndNewlines).data(using: .utf8),
-               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-               let message = json["message"] as? String,
+               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { continue }
+            if proposedLogin != nil, json["loginCommitted"] as? Bool == true {
+                sessionCommitted = true
+                continue
+            }
+            if let challenge = json["loginReady"] as? String {
+                confirmLogin(json, challenge: challenge)
+                continue
+            }
+            if let message = json["message"] as? String,
                json["phase"] != nil || message.hasPrefix("正在") || message.hasPrefix("首次准备：") || message.hasPrefix("已提取认证组件") || message == "已复用认证组件缓存" || message == "认证组件准备完成，正在验证 Apple 账户" {
                 title = message
                 if message == "已复用认证组件缓存" || message.hasPrefix("认证组件准备完成") {
@@ -395,12 +483,25 @@ final class Runner: ObservableObject {
         case nil: break
         }
     }
-    @MainActor func trashFiles(_ files: [URL], expected: [String: Core.FileStamp],
-                               move: ((URL) throws -> Void)? = nil)
-        async -> Result<(removed: Set<String>, failures: [String]), Error> {
-        let result = await fileWork("正在将 IPA 移到废纸篓…") {
-            if let move { return Core.recycleIPAs(files, expected: expected, move: move) }
-            return Core.recycleIPAs(files, expected: expected)
+    struct TrashOutcome: Sendable {
+        let removed: Set<String>
+        let failures: [String]
+        let present: [String: Core.FileStamp]
+    }
+
+    func trashFiles(_ files: [URL], expected: [String: Core.FileStamp],
+                    move: (@Sendable (URL) throws -> Void)? = nil) async -> Result<TrashOutcome, Error> {
+        let result = await fileWork("正在将 IPA 移到废纸篓…", privateFiles: files) {
+            let outcome: (removed: Set<String>, failures: [String])
+            if let move { outcome = Core.recycleIPAs(files, expected: expected, move: move) }
+            else { outcome = Core.recycleIPAs(files, expected: expected) }
+            // An earlier item may already have been put back while the last
+            // move was pending. Read after all moves, off the main actor.
+            var present = [String: Core.FileStamp]()
+            for path in outcome.removed {
+                present[path] = IPAFileFact.read(URL(fileURLWithPath: path, isDirectory: false)).stamp
+            }
+            return TrashOutcome(removed: outcome.removed, failures: outcome.failures, present: present)
         }
         if case .success(let outcome) = result {
             let count = outcome.removed.count
@@ -414,15 +515,25 @@ final class Runner: ObservableObject {
         return result
     }
 
-    @MainActor func fileWork<T>(_ title: String, preserveFailure: Bool = false, operation: @escaping () throws -> T) async -> Result<T, Error> {
+    func protectDiagnosticFile(_ file: URL) {
+        for value in [file.path, file.lastPathComponent] where !value.isEmpty && !diagnosticSecrets.contains(value) {
+            diagnosticSecrets.append(value)
+        }
+    }
+
+    func fileWork<T: Sendable>(_ title: String, preserveFailure: Bool = false, privateFiles: [URL] = [],
+                               operation: @escaping @Sendable () throws -> T) async -> Result<T, Error> {
         let hadPriorFailure = busy && diagnostic?.hasFailedResult == true
         let previousTitle = self.title
         let previousHint = self.hint
         if !busy {
             batchFailure = nil
             diagnostic = TaskDiagnostic(title: title, tool: "文件操作")
-            diagnosticSecrets = []
+            sessionRefresh = nil
+            diagnosticSecrets = privateFiles.flatMap { [$0.path, $0.lastPathComponent] }
             output = ""; log = ""
+        } else {
+            for file in privateFiles { protectDiagnosticFile(file) }
         }
         if holdsCompletion && !preserveFailure { diagnostic?.resume() }
         diagnostic?.stage(title)
@@ -441,6 +552,7 @@ final class Runner: ObservableObject {
                 if !holdsCompletion { diagnostic?.finish("成功") }
             }
         case .failure(let error):
+            for file in (error as? DeskError)?.privateFiles ?? [] { protectDiagnosticFile(file) }
             self.title = "操作失败"
             if output.isEmpty { output = error.localizedDescription }
             if log.isEmpty { log = error.localizedDescription + "\n" }
@@ -448,16 +560,18 @@ final class Runner: ObservableObject {
         }
         return result
     }
-    @MainActor func beginBatch(_ title: String, tool: String = "unfairplay") -> UUID? {
+    func beginBatch(_ title: String, tool: String = "unfairplay", files: [URL] = []) -> UUID? {
         guard !busy else { return nil }
         let token = UUID()
         batchID = token
+        sessionRefresh = nil
         self.title = title
         var initial = TaskDiagnostic(title: title, tool: tool)
         initial.stage("准备任务")
         diagnostic = initial
         batchFailure = nil
-        diagnosticSecrets = []
+        // Pin even unusual filenames (quotes, newlines) for every task in the batch.
+        diagnosticSecrets = files.flatMap { [$0.path, $0.lastPathComponent] }
         diagnosticPhase = ""
         componentFraction = nil; componentSteps = nil; downloadSize = nil
         componentsReady = false; awaitingResume = false; receivedCounters = false
@@ -467,7 +581,7 @@ final class Runner: ObservableObject {
         Runner.active[id] = self
         return token
     }
-    @MainActor func recordBatchFailure(_ stepTitle: String, detail: String) {
+    func recordBatchFailure(_ stepTitle: String, detail: String) {
         if batchID != nil {
             if diagnostic == nil {
                 diagnostic = TaskDiagnostic(title: stepTitle, tool: "unfairplay")
@@ -489,12 +603,12 @@ final class Runner: ObservableObject {
             if log.isEmpty { log = detail + "\n" }
         }
     }
-    @MainActor func markDiagnosticFailure(_ stageName: String? = nil, detail: String? = nil) {
+    func markDiagnosticFailure(_ stageName: String? = nil, detail: String? = nil) {
         if let stageName, !stageName.isEmpty { diagnostic?.stage(stageName) }
         diagnostic?.finish("失败")
         if let detail, !detail.isEmpty, output.isEmpty { output = detail }
     }
-    @MainActor func finishBatch(_ token: UUID) {
+    func finishBatch(_ token: UUID) {
         guard batchID == token, process == nil else { return }
         if cancelled {
             if diagnostic?.result != "已取消" { diagnostic?.finish("已取消") }
@@ -514,12 +628,12 @@ final class Runner: ObservableObject {
         holdsCompletion = false
         updateCompletionState()
     }
-    @MainActor func abandonSave() {
+    func abandonSave() {
         title = "已放弃保存结果"
         diagnostic?.finish("已取消")
     }
 
-    @MainActor func finishCompletion() {
+    func finishCompletion() {
         guard holdsCompletion else { return }
         if diagnostic?.result == "运行中" {
             diagnostic?.finish(cancelled ? "已取消" : "成功")
@@ -528,9 +642,22 @@ final class Runner: ObservableObject {
         holdsCompletion = false
         updateCompletionState()
     }
-    @MainActor func saveFile(_ operation: @escaping () throws -> Void) async -> Result<Void, Error> {
+    func saveFile(_ operation: @escaping @Sendable () throws -> Void) async -> Result<Void, Error> {
+        await saveResult(operation)
+    }
+    // Protect the requested name even if the write fails. A retry or automatic
+    // conflict resolution can also produce a different final filename.
+    func savePublication(to destination: URL,
+                         _ operation: @escaping @Sendable () throws -> Core.Publication) async -> Result<Core.Publication, Error> {
+        let result = await saveResult(privateFiles: [destination], operation)
+        if case .success(let publication) = result { protectDiagnosticFile(publication.url) }
+        return result
+    }
+
+    func saveResult<T: Sendable>(privateFiles: [URL] = [],
+                                 _ operation: @escaping @Sendable () throws -> T) async -> Result<T, Error> {
         let started = Date()
-        let result = await fileWork("正在保存文件…", operation: operation)
+        let result = await fileWork("正在保存文件…", privateFiles: privateFiles, operation: operation)
         log += String(format: "\n文件保存耗时：%.2f 秒\n", Date().timeIntervalSince(started))
         switch result {
         case .success: title = "文件已保存"
@@ -547,21 +674,23 @@ final class Runner: ObservableObject {
         TaskDiagnostic.safeDetail(text, secrets: diagnosticSecrets + (batchFailure?.secrets ?? []))
     }
 
-    func diagnosticReport(detail: String) -> String {
+    func alertDiagnostic(_ detail: String) -> AlertDiagnostic {
+        alertDiagnostic(sections: [detail])
+    }
+
+    func alertDiagnostic(sections: [String]) -> AlertDiagnostic {
+        let secrets = diagnosticSecrets + (batchFailure?.secrets ?? [])
         if let failure = batchFailure, diagnostic?.hasFailedResult != true {
-            var mergedSecrets = failure.secrets
-            for secret in diagnosticSecrets where !mergedSecrets.contains(secret) {
-                mergedSecrets.append(secret)
-            }
-            return failure.diagnostic.report(
-                detail: detail,
-                output: failure.output.isEmpty ? failure.log : failure.output,
-                secrets: mergedSecrets
-            )
+            return failure.diagnostic.alert(sections: sections, output: failure.output.isEmpty ? failure.log : failure.output,
+                                            secrets: secrets)
         }
         var record = diagnostic ?? TaskDiagnostic(title: "应用操作", tool: "UnfairPlay")
         if diagnostic == nil { record.finish("应用提示") }
-        return record.report(detail: detail, output: output.isEmpty ? log : output, secrets: diagnosticSecrets)
+        return record.alert(sections: sections, output: output.isEmpty ? log : output, secrets: secrets)
+    }
+
+    func diagnosticReport(detail: String) -> String {
+        alertDiagnostic(detail).report
     }
     func stop() {
         guard !privileged && !saving else { return }

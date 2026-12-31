@@ -108,6 +108,7 @@ struct SearchQuery {
     @Published private(set) var purchaseStatusByAccount: [UUID: [String: CatalogPurchaseStatus]] = [:]
     private(set) var activeAccountID: UUID?
     @Published private var directLookup: (id: String, country: String, app: CatalogApp?)?
+    @Published private(set) var appLookupFailed = false
     private var task: Task<Void, Never>?
     private var generation = UUID()
     private var usesManualCountry = false
@@ -124,10 +125,11 @@ struct SearchQuery {
         apps = []
         searched = false
         directLookup = nil
+        appLookupFailed = false
     }
     func selectApp(_ id: String?) {
         guard appID != id else { return }
-        cancel(); appID = id; clearVersions()
+        cancel(); appID = id; appLookupFailed = false; clearVersions()
     }
     func clearVersions() {
         versions = []; versionsLoaded = false; error = nil
@@ -140,7 +142,11 @@ struct SearchQuery {
         usesManualCountry = false
         activeAccountID = accountID
         purchaseStatus = accountID.flatMap { purchaseStatusByAccount[$0] } ?? [:]
-        clearAccountVersionSelection()
+        // The version ID is the user's choice for this app. Metadata and
+        // entitlement information are account-specific and must be reloaded.
+        if appID == nil || !validVersion { selectedVersion = "" }
+        details = [:]
+        metadataError = nil
     }
     func recordPurchaseStatus(_ status: CatalogPurchaseStatus?, for appID: String, accountID: UUID?) {
         guard let accountID else {
@@ -231,12 +237,21 @@ struct SearchQuery {
         guard let directLookup, directLookup.id == id, directLookup.country == country else { return nil }
         return directLookup
     }
-    func lookUpAppName(_ id: String) async {
-        guard isWaitingForAppName(id) else { return }
+    func lookUpAppName(_ id: String, lookup: (String, String) async throws -> [CatalogApp] = {
+        try await CatalogService.search($0, country: $1, timeout: 5)
+    }) async {
+        guard appID == id, isWaitingForAppName(id) else { return }
         let region = country
-        let matches = try? await CatalogService.search(id, country: region, timeout: 5)
-        guard !Task.isCancelled, appID == id, country == region else { return }
-        directLookup = (id, region, matches?.first)
+        appLookupFailed = false
+        do {
+            let matches = try await lookup(id, region)
+            guard !Task.isCancelled, appID == id, country == region else { return }
+            directLookup = (id, region, matches.first)
+        } catch {
+            guard !Task.isCancelled, appID == id, country == region else { return }
+            // Only a successful empty response can confirm a missing listing.
+            appLookupFailed = true
+        }
     }
     nonisolated static func country(forStoreFront storeFront: String?) -> String {
         StorefrontRegions.defaultCountry(for: storeFront)
@@ -249,12 +264,23 @@ struct SearchQuery {
         !value.isEmpty && value.utf8.allSatisfy { (48...57).contains($0) } && UInt64(value).map { $0 > 0 } == true
     }
 
+    #if DESK_TESTING
+    // The keyboard regression drives real SwiftUI focus with an offline catalog.
+    var fixtureSearch: ((String) async throws -> [CatalogApp])?
+    #endif
+
     func search(_ query: String) {
         cancel(); error = nil; searched = false; apps = []; busy = true
         let token = generation, country = country
         task = Task {
             do {
+                #if DESK_TESTING
+                let matches: [CatalogApp]
+                if let fixtureSearch { matches = try await fixtureSearch(country) }
+                else { matches = try await CatalogService.search(query, country: country) }
+                #else
                 let matches = try await CatalogService.search(query, country: country)
+                #endif
                 guard generation == token else { return }
                 apps = matches; searched = true; busy = false; task = nil
             } catch {
@@ -266,6 +292,9 @@ struct SearchQuery {
     }
     func loadPublicHistory() {
         guard let appID else { return }
+        #if DESK_TESTING
+        if fixtureSearch != nil { versionsLoaded = true; return }
+        #endif
         cancel(); error = nil; busy = true
         let token = generation, source = source
         task = Task {
@@ -304,24 +333,31 @@ enum CatalogService {
         }
         return data
     }
-    static func search(_ term: String, country: String, timeout: TimeInterval = 20) async throws -> [CatalogApp] {
+    static func search(_ term: String, country: String, timeout: TimeInterval = 20,
+                       fetch: (URL, TimeInterval) async throws -> Data = request) async throws -> [CatalogApp] {
         let query = term.trimmingCharacters(in: .whitespacesAndNewlines)
-        let id = Core.appID(query)
-        let bundleID = query.range(of: #"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$"#, options: .regularExpression) != nil ? query : nil
-        let parameter = id != nil ? "id" : bundleID != nil ? "bundleId" : "term"
-        let endpoint = parameter == "term" ? "search" : "lookup"
-        var url = URLComponents(string: "https://itunes.apple.com/" + endpoint)!
-        url.queryItems = [URLQueryItem(name: parameter, value: id ?? bundleID ?? query), URLQueryItem(name: "country", value: country)]
-        if endpoint == "search" {
-            url.queryItems! += [URLQueryItem(name: "entity", value: "software"), URLQueryItem(name: "limit", value: "20")]
-        }
         struct Response: Decodable { let results: [CatalogApp] }
-        let result = try JSONDecoder().decode(Response.self, from: await request(url.url!, timeout: timeout))
-        var seen = Set<Int64>()
-        return result.results.filter {
-            $0.id > 0 && (id == nil || String($0.id) == id) &&
-                (bundleID == nil || $0.bundleID.lowercased() == bundleID?.lowercased()) && seen.insert($0.id).inserted
+        func matches(_ parameter: String, _ value: String) async throws -> [CatalogApp] {
+            let endpoint = parameter == "term" ? "search" : "lookup"
+            var url = URLComponents(string: "https://itunes.apple.com/" + endpoint)!
+            url.queryItems = [URLQueryItem(name: parameter, value: value), URLQueryItem(name: "country", value: country)]
+            if endpoint == "search" {
+                url.queryItems! += [URLQueryItem(name: "entity", value: "software"), URLQueryItem(name: "limit", value: "20")]
+            }
+            let result = try JSONDecoder().decode(Response.self, from: await fetch(url.url!, timeout))
+            var seen = Set<Int64>()
+            return result.results.filter {
+                $0.id > 0 && (parameter != "id" || String($0.id) == value) &&
+                    (parameter != "bundleId" || $0.bundleID.lowercased() == value.lowercased()) && seen.insert($0.id).inserted
+            }
         }
+        if let id = Core.appID(query) { return try await matches("id", id) }
+        if query.range(of: #"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$"#, options: .regularExpression) != nil {
+            let exact = try await matches("bundleId", query)
+            if !exact.isEmpty { return exact }
+            try Task.checkCancellation()
+        }
+        return try await matches("term", query)
     }
     static func history(_ appID: String, source: VersionSource) async throws -> [CatalogHistoryVersion] {
         guard DownloadCatalog.numericID(appID) else { throw DeskError("请输入有效的 App ID。") }

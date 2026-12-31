@@ -70,11 +70,17 @@ import Security
         precondition(hint([], state: .invalid)?.text == "尚未找到匹配模型")
         precondition(hint(["00000001:00000002"], state: .valid)?.text == "当前档案模型匹配")
         let c1f2Metadata = try JSONDecoder().decode(IPAMetadata.self, from: Data(#"{"path":"/tmp/c1f2.ipa","status":"encrypted","selector_ids":["e3cfae50:00000002"],"selector_scan_complete":true}"#.utf8))
-        precondition(c1f2Metadata.isC1F2Personalized && !metadata.isC1F2Personalized)
+        let a775Metadata = try JSONDecoder().decode(IPAMetadata.self, from: Data(#"{"path":"/tmp/a775.ipa","status":"encrypted","selector_ids":["a775eea7:00000005"],"selector_scan_complete":true}"#.utf8))
+        precondition(c1f2Metadata.isC1F2Personalized && c1f2Metadata.isPermasignPersonalized && !c1f2Metadata.isA775Personalized && !metadata.isC1F2Personalized)
+        precondition(a775Metadata.isA775Personalized && a775Metadata.isPermasignPersonalized && !a775Metadata.isC1F2Personalized && a775Metadata.permasignProfileTag == "a775")
         precondition(IPAModelHint.resolve(c1f2Metadata, profiles: [hintProfile], selected: hintProfile.id,
                                           selectors: [:], states: [:])?.text == "3u 永久签名 (c1f2)")
+        precondition(IPAModelHint.resolve(a775Metadata, profiles: [hintProfile], selected: hintProfile.id,
+                                          selectors: [:], states: [:])?.text == "i4 永久签名 (a775)")
         precondition(C1F2Naming.suggestedFilename(for: URL(fileURLWithPath: "/tmp/LocalDevVPN_1.3.0.ipa")) == "LocalDevVPN_1.3.0.c1f2.ipa")
         precondition(C1F2Naming.suggestedFilename(for: URL(fileURLWithPath: "/tmp/LocalDevVPN_1.3.0.c1f2.ipa")) == "LocalDevVPN_1.3.0.c1f2.ipa")
+        precondition(C1F2Naming.suggestedFilename(for: URL(fileURLWithPath: "/tmp/LocalDevVPN_1.3.0.c1f2.ipa"), profileTag: "a775") == "LocalDevVPN_1.3.0.a775.ipa")
+        precondition(C1F2Naming.suggestedFilename(for: URL(fileURLWithPath: "/tmp/LocalDevVPN_1.3.0.a775.ipa"), profileTag: "c1f2") == "LocalDevVPN_1.3.0.c1f2.ipa")
         let deviceList = try JSONDecoder().decode(DeviceListResponse.self, from: Data(#"{"success":true,"devices":[{"udid":"00008150-0011223344556677","name":"iPhone","product_type":"iPhone18,2","product_version":"26.0","connection":"USB","paired":true,"airfair_synced":true}]}"#.utf8))
         precondition(deviceList.success && deviceList.devices?.first?.airfairSynced == true && deviceList.devices?.first?.systemSummary == "iPhone18,2 · iOS 26.0 · USB")
         let incompleteMetadata = try JSONDecoder().decode(IPAMetadata.self, from: Data(#"{"path":"/tmp/synthetic.ipa","status":"encrypted","selector_ids":["00000001:00000002"],"selector_scan_complete":false}"#.utf8))
@@ -453,7 +459,8 @@ import Security
                 try Self.model(source.appendingPathComponent("model.bin"))
                 try Core.installModels(source, to: dest)
                 let valid = Core.hasModel(dest)
-                try fm.removeItem(at: source); try fm.removeItem(at: dest)
+                try FileManager.default.removeItem(at: source)
+                try FileManager.default.removeItem(at: dest)
                 return valid
             }
         }
@@ -820,8 +827,10 @@ import Security
         precondition(Core.errorHint("authorization cancelled", privileged: true).contains("管理员授权"))
         precondition(Core.errorHint("无法连接到系统 usbmuxd 服务").contains("USB"))
         precondition(Core.errorHint("设备尚未与这台 Mac 建立信任配对").contains("信任"))
+        precondition(Core.errorHint("i4 AirFair 服务拒绝授权请求").contains("a2-s.i4.cn"))
         precondition(Core.errorHint("3u AirFair 服务拒绝授权请求").contains("a2-s.3u.com"))
-        precondition(Core.errorHint("does not have a matching key in the FairPlay keybag").contains("c1f2"))
+        precondition(Core.errorHint("does not have a matching key in the FairPlay keybag").contains("c1f2") &&
+                     Core.errorHint("does not have a matching key in the FairPlay keybag").contains("a775"))
         precondition(Core.email(in: "{\"success\":true,\"email\":\"A@Example.com\"}") == "a@example.com")
         print("PASS: abandoned staging recovery, account email parsing and actionable Chinese error hints")
 
@@ -1007,7 +1016,7 @@ import Security
         postToolFailRunner.finishCompletion()
         postToolFailRunner.finishBatch(postToolToken)
         let postToolDiag = postToolFailRunner.diagnosticReport(detail: "报告写入失败")
-        precondition(postToolDiag.contains("结果  失败") && postToolDiag.contains("engine stdout context") && postToolDiag.contains("report disk full") && postToolDiag.contains("写入 postfail.ipa 解密报告失败"))
+        precondition(postToolDiag.contains("结果  失败") && postToolDiag.contains("engine stdout context") && postToolDiag.contains("report disk full") && postToolDiag.contains("写入 [文件] 解密报告失败") && !postToolDiag.contains("postfail.ipa"))
 
         // Partial batch failure must not be overwritten by subsequent successful item
         let partialRunner = Runner(verify: {})
@@ -1067,6 +1076,9 @@ import Security
             precondition(Core.localSessionStatus(accountID: realLegacyKeychainID, canDownload: true, fallbackStatus: "已登录", root: sessionStatusRoot) == "旧版会话待首次使用时迁移")
             _ = SecItemDelete(legacyKCBaseQuery as CFDictionary)
             precondition(!Core.hasLegacyKeychainSession(realLegacyKeychainID))
+            print("CHECK: synthetic legacy keychain item round trip passed")
+        } else {
+            print("SKIP: synthetic legacy keychain write unavailable (\(addStatus))")
         }
         print("PASS: local session status distinguishes migrated encrypted session, pending 1.5.7 legacy session, and missing session")
 
@@ -1183,6 +1195,17 @@ import Security
         precondition(devA.resolvedAirFairState(locallyRecorded: true) == .unsyncedPreviouslySynced)
         precondition(!devA.resolvedAirFairState(locallyRecorded: true).isConfirmedSynced)
         precondition(devB.resolvedAirFairState(locallyRecorded: false) == .syncedOnDevice)
+        var only3UDev = devB
+        only3UDev.syncedSelectors = ["e3cfae50:00000002"]
+        only3UDev.syncedProviders = ["3u"]
+        precondition(only3UDev.resolvedAirFairState(for: .threeU, locallyRecorded: false) == .syncedOnDevice)
+        precondition(only3UDev.resolvedAirFairState(for: .i4, locallyRecorded: false) == .syncedOtherProvider(.threeU))
+        precondition(!only3UDev.resolvedAirFairState(for: .i4, locallyRecorded: false).isConfirmedSynced)
+        var dualDev = only3UDev
+        dualDev.syncedSelectors = ["e3cfae50:00000002", "a775eea7:00000005"]
+        dualDev.syncedProviders = ["3u", "i4"]
+        precondition(dualDev.resolvedAirFairState(for: .i4, locallyRecorded: false) == .syncedOnDevice)
+        precondition(dualDev.resolvedAirFairState(for: .threeU, locallyRecorded: false) == .syncedOnDevice)
         var unknownDev = devA
         unknownDev.airfairStatus = "unknown"
         precondition(unknownDev.resolvedAirFairState(locallyRecorded: true) == .unknown(previouslySynced: true))

@@ -3,6 +3,7 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -72,7 +73,7 @@ func TestStep3OverflowBoundsAndSymlinkRejection(t *testing.T) {
 		_, _ = w.Write(makeAirFairPack(bad[:], packKindStep3Resp))
 	}}
 	client := &http.Client{Transport: airFairHTTPTransport}
-	if _, _, _, err := airFairStep3(client, "https://a2-s.3u.com", []byte("req")); err == nil || !strings.Contains(err.Error(), "数据截断") {
+	if _, _, _, err := airFairStep3(context.Background(), client, "https://a2-s.3u.com", []byte("req")); err == nil || !strings.Contains(err.Error(), "数据截断") {
 		t.Fatalf("expected truncation error for huge uint32 length, got %v", err)
 	}
 
@@ -139,9 +140,9 @@ func generateSelfSignedCertPEM(t *testing.T) ([]byte, []byte, tls.Certificate) {
 	return certPEM, keyPEM, tlsCert
 }
 
-func buildTestC1F2IPA(t *testing.T, dir string) string {
+func buildTestPermasignIPA(t *testing.T, dir, filename string, user, key [4]byte) string {
 	t.Helper()
-	ipaPath := filepath.Join(dir, "TestApp.c1f2.ipa")
+	ipaPath := filepath.Join(dir, filename)
 	f, err := os.Create(ipaPath)
 	if err != nil {
 		t.Fatal(err)
@@ -158,7 +159,6 @@ func buildTestC1F2IPA(t *testing.T, dir string) string {
 	w1, _ := zw.Create("Payload/TestApp.app/Info.plist")
 	_, _ = w1.Write(infoBytes)
 
-	// Minimal valid SINF carrying selector e3cfae50:00000002
 	atom := func(typ string, p []byte) []byte {
 		b := make([]byte, 8+len(p))
 		binary.BigEndian.PutUint32(b[:4], uint32(len(b)))
@@ -166,14 +166,20 @@ func buildTestC1F2IPA(t *testing.T, dir string) string {
 		copy(b[8:], p)
 		return b
 	}
-	u := []byte{0xe3, 0xcf, 0xae, 0x50}
-	k := []byte{0x00, 0x00, 0x00, 0x02}
-	sinf := atom("sinf", atom("schi", append(atom("user", u), atom("key ", k)...)))
+	sinf := atom("sinf", atom("schi", append(atom("user", user[:]), atom("key ", key[:])...)))
 	w2, _ := zw.Create("Payload/TestApp.app/SC_Info/TestApp.sinf")
 	_, _ = w2.Write(sinf)
 	_ = zw.Close()
 	_ = f.Close()
 	return ipaPath
+}
+
+func buildTestC1F2IPA(t *testing.T, dir string) string {
+	return buildTestPermasignIPA(t, dir, "TestApp.c1f2.ipa", [4]byte{0xe3, 0xcf, 0xae, 0x50}, [4]byte{0x00, 0x00, 0x00, 0x02})
+}
+
+func buildTestA775IPA(t *testing.T, dir string) string {
+	return buildTestPermasignIPA(t, dir, "TestApp.a775.ipa", [4]byte{0xa7, 0x75, 0xee, 0xa7}, [4]byte{0x00, 0x00, 0x00, 0x05})
 }
 
 type mockIOSHarness struct {
@@ -661,25 +667,23 @@ func TestEndToEndAirFairSyncAndInstall(t *testing.T) {
 	harness, dialer := startMockIOSHarness(t)
 	prevDial := usbmuxDialFunc
 	prevTransport := airFairHTTPTransport
-	stagingJournalMu.Lock()
 	prevJournal := stagingJournalPath
 	stagingJournalPath = filepath.Join(t.TempDir(), "pending-device-staging.json")
-	stagingJournalMu.Unlock()
 	usbmuxDialFunc = dialer
 	defer func() {
 		usbmuxDialFunc = prevDial
 		airFairHTTPTransport = prevTransport
-		stagingJournalMu.Lock()
 		stagingJournalPath = prevJournal
-		stagingJournalMu.Unlock()
 	}()
 
 	// Mock 3u AirFair cloud server verifying Step 2 + cookie persistence + Step 3
 	var sawCookie bool
 	var httpCalls int
+	var lastHost string
 	var onStep2Hook func()
 	airFairHTTPTransport = handlerRoundTripper{handler: func(w http.ResponseWriter, r *http.Request) {
 		httpCalls++
+		lastHost = r.URL.Host
 		raw, err := io.ReadAll(r.Body)
 		if err != nil {
 			t.Errorf("read body: %v", err)
@@ -741,7 +745,7 @@ func TestEndToEndAirFairSyncAndInstall(t *testing.T) {
 	if err != nil || len(muxDevs) != 1 {
 		t.Fatalf("listMuxDevices: %v, count=%d", err, len(muxDevs))
 	}
-	before := inspectConnectedDevice(muxDevs[0])
+	before := inspectConnectedDevice(context.Background(), muxDevs[0])
 	if !before.Paired || before.AirFairSynced || before.AirFairStatus != "unsynced" || before.Name != "Mock iPhone 17 Pro" {
 		t.Fatalf("unexpected device entry before sync: %+v", before)
 	}
@@ -764,7 +768,7 @@ func TestEndToEndAirFairSyncAndInstall(t *testing.T) {
 	}
 	defer ld.Close()
 
-	outcome, err := installIPAToDevice(ld, ipaPath, true, false, cloudURL, nil, func(_, _ string, _, _ int) {})
+	outcome, err := installIPAToDevice(context.Background(), ld, ipaPath, true, false, "3u", cloudURL, func(_, _ string, _, _ int) {})
 	onStep2Hook = nil
 	if err != nil {
 		t.Fatalf("installIPAToDevice: %v", err)
@@ -793,12 +797,12 @@ func TestEndToEndAirFairSyncAndInstall(t *testing.T) {
 	ipaPath = buildTestC1F2IPA(t, t.TempDir())
 
 	// 3. Re-inspect device: AirFairSynced is now true ("synced"), and withSync=false makes zero HTTP calls
-	after := inspectConnectedDevice(muxDevs[0])
-	if !after.AirFairSynced || after.AirFairStatus != "synced" {
-		t.Fatalf("expected AirFairStatus=synced after sync: %+v", after)
+	after := inspectConnectedDevice(context.Background(), muxDevs[0])
+	if !after.AirFairSynced || after.AirFairStatus != "synced" || len(after.SyncedProviders) != 1 || after.SyncedProviders[0] != "3u" {
+		t.Fatalf("expected AirFairStatus=synced (3u) after sync: %+v", after)
 	}
 	callsBeforeNoSync := httpCalls
-	skipped, err := installIPAToDevice(ld, ipaPath, false, true, cloudURL, nil, func(_, _ string, _, _ int) {})
+	skipped, err := installIPAToDevice(context.Background(), ld, ipaPath, false, true, "", cloudURL, func(_, _ string, _, _ int) {})
 	if err != nil || !skipped.AlreadyInstalled {
 		t.Fatalf("expected AlreadyInstalled=true: outcome=%+v err=%v", skipped, err)
 	}
@@ -806,11 +810,31 @@ func TestEndToEndAirFairSyncAndInstall(t *testing.T) {
 		t.Fatalf("expected 0 AirFair HTTP calls when withSync=false, got %d", httpCalls-callsBeforeNoSync)
 	}
 
+	// 3b. Default i4 provider hits a2-s.i4.cn, rejects mismatched c1f2 IPA when withSync=true, and accumulates both 3u + i4 markers
+	a775IPA := buildTestA775IPA(t, t.TempDir())
+	if _, err := installIPAToDevice(context.Background(), ld, ipaPath, true, false, "i4", "", func(_, _ string, _, _ int) {}); err == nil || !strings.Contains(err.Error(), "a775") {
+		t.Fatalf("expected channel mismatch error when installing c1f2 IPA under i4 sync, got %v", err)
+	}
+	i4Sync, err := runAirFairSync(context.Background(), ld, "i4", "", func(_, _ string, _, _ int) {})
+	if err != nil {
+		t.Fatalf("runAirFairSync(context.Background(), i4): %v", err)
+	}
+	if lastHost != "a2-s.i4.cn" || i4Sync.Provider != "i4" || i4Sync.Selector != "a775eea7:00000005" {
+		t.Fatalf("unexpected i4 sync outcome (host=%q): %+v", lastHost, i4Sync)
+	}
+	bothSynced := inspectConnectedDevice(context.Background(), muxDevs[0])
+	if len(bothSynced.SyncedSelectors) != 2 || len(bothSynced.SyncedProviders) != 2 {
+		t.Fatalf("expected merged 3u+i4 synced selectors on device, got %+v", bothSynced)
+	}
+	if _, err := installIPAToDevice(context.Background(), ld, a775IPA, true, true, "", "", func(_, _ string, _, _ int) {}); err != nil {
+		t.Fatalf("installIPAToDevice(a775, auto provider): %v", err)
+	}
+
 	// If device marker is erased (e.g. device restored), inspectConnectedDevice reports "unsynced"
 	harness.mu.Lock()
 	delete(harness.files, airFairMarkerPath)
 	harness.mu.Unlock()
-	resetEntry := inspectConnectedDevice(muxDevs[0])
+	resetEntry := inspectConnectedDevice(context.Background(), muxDevs[0])
 	if resetEntry.AirFairSynced || resetEntry.AirFairStatus != "unsynced" {
 		t.Fatalf("expected unsynced after device marker removal, got %+v", resetEntry)
 	}
@@ -824,7 +848,7 @@ func TestEndToEndAirFairSyncAndInstall(t *testing.T) {
 			_ = f.Close()
 		}
 	}
-	if _, err := installIPAToDevice(ld, mutatedIPA, true, false, cloudURL, nil, func(_, _ string, _, _ int) {}); err == nil {
+	if _, err := installIPAToDevice(context.Background(), ld, mutatedIPA, true, false, "3u", cloudURL, func(_, _ string, _, _ int) {}); err == nil {
 		t.Fatal("expected in-place file mutation during sync to abort install")
 	}
 	onStep2Hook = nil
@@ -839,7 +863,7 @@ func TestEndToEndAirFairSyncAndInstall(t *testing.T) {
 	}
 	harness.mu.Unlock()
 
-	if _, err := installIPAToDevice(ld, ipaPath, false, false, cloudURL, nil, func(_, _ string, _, _ int) {}); err == nil {
+	if _, err := installIPAToDevice(context.Background(), ld, ipaPath, false, false, "", cloudURL, func(_, _ string, _, _ int) {}); err == nil {
 		t.Fatal("expected install failure when failInstall=true")
 	}
 	harness.mu.Lock()
@@ -856,7 +880,7 @@ func TestEndToEndAirFairSyncAndInstall(t *testing.T) {
 	// if cleanup fails while disconnected, reconnect sweep deletes the recorded staging file!
 	hangCh := make(chan struct{})
 	startedCh := make(chan string, 1)
-	cancelCh := make(chan struct{})
+	installCtx, cancelInstall := context.WithCancel(context.Background())
 	harness.mu.Lock()
 	harness.hangInstallCh = hangCh
 	harness.installStarted = startedCh
@@ -864,11 +888,18 @@ func TestEndToEndAirFairSyncAndInstall(t *testing.T) {
 
 	errCh := make(chan error, 1)
 	go func() {
-		_, cErr := installIPAToDevice(ld, ipaPath, false, false, cloudURL, cancelCh, func(_, _ string, _, _ int) {})
+		_, cErr := installIPAToDevice(installCtx, ld, ipaPath, false, false, "", cloudURL, func(_, _ string, _, _ int) {})
 		errCh <- cErr
 	}()
 	stagedPath := <-startedCh
-	close(cancelCh)
+	_ = inspectConnectedDevice(context.Background(), muxDevs[0])
+	harness.mu.Lock()
+	_, activeAfterScan := harness.files[stagedPath]
+	harness.mu.Unlock()
+	if !activeAfterScan {
+		t.Error("device refresh deleted active staging file")
+	}
+	cancelInstall()
 	cancelErr := <-errCh
 	close(hangCh)
 	if !errors.Is(cancelErr, errOperationCancelled) {
@@ -886,7 +917,7 @@ func TestEndToEndAirFairSyncAndInstall(t *testing.T) {
 	// Simulate failed cleanup during disconnect, followed by automatic sweep on next list
 	hangCh2 := make(chan struct{})
 	startedCh2 := make(chan string, 1)
-	cancelCh2 := make(chan struct{})
+	installCtx2, cancelInstall2 := context.WithCancel(context.Background())
 	harness.mu.Lock()
 	harness.hangInstallCh = hangCh2
 	harness.installStarted = startedCh2
@@ -895,11 +926,11 @@ func TestEndToEndAirFairSyncAndInstall(t *testing.T) {
 
 	errCh2 := make(chan error, 1)
 	go func() {
-		_, cErr := installIPAToDevice(ld, ipaPath, false, false, cloudURL, cancelCh2, func(_, _ string, _, _ int) {})
+		_, cErr := installIPAToDevice(installCtx2, ld, ipaPath, false, false, "", cloudURL, func(_, _ string, _, _ int) {})
 		errCh2 <- cErr
 	}()
 	stagedPath2 := <-startedCh2
-	close(cancelCh2)
+	cancelInstall2()
 	cancelErr2 := <-errCh2
 	close(hangCh2)
 	if cancelErr2 == nil || !strings.Contains(cancelErr2.Error(), "下次连接") {
@@ -916,7 +947,7 @@ func TestEndToEndAirFairSyncAndInstall(t *testing.T) {
 	}
 
 	// Reconnect (`inspectConnectedDevice`) must sweep and delete stagedPath2
-	_ = inspectConnectedDevice(muxDevs[0])
+	_ = inspectConnectedDevice(context.Background(), muxDevs[0])
 	harness.mu.Lock()
 	_, existsAfterSweep := harness.files[stagedPath2]
 	harness.mu.Unlock()

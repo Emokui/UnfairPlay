@@ -15,7 +15,12 @@ import (
 const (
 	C1F2SelectorUser uint32 = 0xe3cfae50
 	C1F2SelectorKey  uint32 = 0x00000002
+	A775SelectorUser uint32 = 0xa775eea7
+	A775SelectorKey  uint32 = 0x00000005
 	c1f2BuyerName           = "Anonymous"
+
+	PermasignProfileC1F2 = "c1f2"
+	PermasignProfileA775 = "a775"
 )
 
 var c1f2AccountCredential = [aes.BlockSize]byte{
@@ -23,18 +28,59 @@ var c1f2AccountCredential = [aes.BlockSize]byte{
 	0xbd, 0xc7, 0xdc, 0x59, 0xef, 0xc4, 0xca, 0x3e,
 }
 
+var a775AccountCredential = [aes.BlockSize]byte{
+	0x33, 0x66, 0x60, 0xd5, 0x64, 0x62, 0xb2, 0xf3,
+	0x6a, 0xcb, 0xe9, 0x95, 0xda, 0x0d, 0x07, 0xde,
+}
+
 // C1F2Selector returns the 3u AirFair keybag selector (e3cfae50:00000002).
 func C1F2Selector() SINFSelector {
 	return SINFSelector{User: C1F2SelectorUser, Key: C1F2SelectorKey}
 }
 
+// A775Selector returns the i4 AirFair keybag selector (a775eea7:00000005).
+func A775Selector() SINFSelector {
+	return SINFSelector{User: A775SelectorUser, Key: A775SelectorKey}
+}
+
+type permasignTarget struct {
+	name       string
+	selector   SINFSelector
+	credential [aes.BlockSize]byte
+}
+
+var (
+	c1f2PermasignTarget = permasignTarget{
+		name:       PermasignProfileC1F2,
+		selector:   C1F2Selector(),
+		credential: c1f2AccountCredential,
+	}
+	a775PermasignTarget = permasignTarget{
+		name:       PermasignProfileA775,
+		selector:   A775Selector(),
+		credential: a775AccountCredential,
+	}
+)
+
+func resolvePermasignTarget(raw string) (permasignTarget, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "c1f2", "3u", "threeu":
+		return c1f2PermasignTarget, nil
+	case "a775", "i4":
+		return a775PermasignTarget, nil
+	default:
+		return permasignTarget{}, fmt.Errorf("unsupported AirFair permasign profile %q (expected a775/i4 or c1f2/3u)", raw)
+	}
+}
+
 // C1F2PrepareOptions configures offline re-personalization of encrypted IPA
-// SINF records to the 3u AirFair c1f2 credential and selector (e3cfae50:00000002).
+// SINF records to an AirFair shared credential and selector (3u c1f2 or i4 a775).
 type C1F2PrepareOptions struct {
 	InputPath          string
 	OutputPath         string
 	CredentialPath     string
 	ModelPath          string
+	TargetProfile      string
 	KeepITunesMetadata bool
 	Force              bool
 	Progress           func(OperationProgress)
@@ -45,6 +91,7 @@ type C1F2SINFRecordReport struct {
 	OriginalSelector            string `json:"original_selector"`
 	TargetSelector              string `json:"target_selector"`
 	AlreadyC1F2                 bool   `json:"already_c1f2"`
+	AlreadyTarget               bool   `json:"already_target"`
 	InputBytes                  int    `json:"input_bytes"`
 	OutputBytes                 int    `json:"output_bytes"`
 	OriginalMode                uint32 `json:"original_mode"`
@@ -59,6 +106,7 @@ type C1F2PrepareResult struct {
 	OutputPath            string                 `json:"output_path"`
 	InputSHA256           string                 `json:"input_sha256"`
 	OutputSHA256          string                 `json:"output_sha256"`
+	TargetProfile         string                 `json:"target_profile"`
 	TargetSelector        string                 `json:"target_selector"`
 	ITunesMetadataRemoved bool                   `json:"itunes_metadata_removed"`
 	Records               []C1F2SINFRecordReport `json:"records"`
@@ -264,7 +312,7 @@ func unwrapSINFWithV3Model(model currentSINFModel, sinf []byte, fields []sinfAto
 	return out, nil
 }
 
-func verifyC1F2SINF(blob []byte) (unwrappedSINFPrivate, error) {
+func verifyPermasignSINF(blob []byte, target permasignTarget) (unwrappedSINFPrivate, error) {
 	var out unwrappedSINFPrivate
 	fields, err := parseSINFFields(blob)
 	if err != nil {
@@ -272,19 +320,19 @@ func verifyC1F2SINF(blob []byte) (unwrappedSINFPrivate, error) {
 	}
 	expected := [...]string{"user", "key ", "iviv", "righ", "name", "priv"}
 	if len(fields) != len(expected) {
-		return out, fmt.Errorf("c1f2 SINF has %d fields, want %d", len(fields), len(expected))
+		return out, fmt.Errorf("%s SINF has %d fields, want %d", target.name, len(fields), len(expected))
 	}
 	for index, typ := range expected {
 		if fields[index].typ != typ {
-			return out, fmt.Errorf("c1f2 SINF field %d is %q, want %q", index, fields[index].typ, typ)
+			return out, fmt.Errorf("%s SINF field %d is %q, want %q", target.name, index, fields[index].typ, typ)
 		}
 	}
 	selector, err := sinfSelector(blob, fields)
 	if err != nil {
 		return out, err
 	}
-	if selector != C1F2Selector() {
-		return out, fmt.Errorf("c1f2 SINF selector is %s, want %s", selector.Identifier(), C1F2Selector().Identifier())
+	if selector != target.selector {
+		return out, fmt.Errorf("%s SINF selector is %s, want %s", target.name, selector.Identifier(), target.selector.Identifier())
 	}
 	rights, err := macOSSINFField(blob, fields, "righ")
 	if err != nil {
@@ -303,19 +351,27 @@ func verifyC1F2SINF(blob []byte) (unwrappedSINFPrivate, error) {
 		return out, err
 	}
 	if len(iviv) != aes.BlockSize || len(rights) != 80 || len(name) != 256 || len(priv) != 440 {
-		return out, fmt.Errorf("c1f2 SINF has invalid geometry")
+		return out, fmt.Errorf("%s SINF has invalid geometry", target.name)
 	}
 	if !bytes.Equal(name, c1f2AnonymousName()) {
-		return out, fmt.Errorf("c1f2 SINF buyer name is not %q", c1f2BuyerName)
+		return out, fmt.Errorf("%s SINF buyer name is not %q", target.name, c1f2BuyerName)
 	}
-	out, err = unwrapSINFWithCredential(blob, rights, name, iviv, priv, c1f2AccountCredential[:])
+	out, err = unwrapSINFWithCredential(blob, rights, name, iviv, priv, target.credential[:])
 	if err != nil {
 		return out, err
 	}
 	return out, nil
 }
 
-func buildC1F2SINFFromUnwrapped(blob []byte, outer []sinfAtom, outerIVIV, outerRights []byte, unwrapped unwrappedSINFPrivate, originalSelector SINFSelector, alreadyC1F2 bool) ([]byte, C1F2SINFRecordReport, error) {
+func verifyC1F2SINF(blob []byte) (unwrappedSINFPrivate, error) {
+	return verifyPermasignSINF(blob, c1f2PermasignTarget)
+}
+
+func verifyA775SINF(blob []byte) (unwrappedSINFPrivate, error) {
+	return verifyPermasignSINF(blob, a775PermasignTarget)
+}
+
+func buildPermasignSINFFromUnwrapped(blob []byte, outer []sinfAtom, outerIVIV, outerRights []byte, unwrapped unwrappedSINFPrivate, target permasignTarget, originalSelector SINFSelector, alreadyTarget bool) ([]byte, C1F2SINFRecordReport, error) {
 	var report C1F2SINFRecordReport
 	expectedRights := [...]string{"veID", "plat", "aver", "tran", "sing", "song", "tool", "medi", "mode", "hi32"}
 	if len(outerRights) != 80 && len(outerRights) != 88 {
@@ -351,9 +407,9 @@ func buildC1F2SINFFromUnwrapped(blob []byte, outer []sinfAtom, outerIVIV, outerR
 	defer clear(normalizedClear)
 
 	if len(normalizedClear) != 440 || !bytes.Equal(normalizedClear[432:], make([]byte, 8)) {
-		return nil, report, fmt.Errorf("c1f2 SINF private cleartext has invalid geometry")
+		return nil, report, fmt.Errorf("%s SINF private cleartext has invalid geometry", target.name)
 	}
-	encrypted, err := macOSSINFCrypt(normalizedClear[:432], c1f2AccountCredential[:], anonymousName, outerIVIV, true)
+	encrypted, err := macOSSINFCrypt(normalizedClear[:432], target.credential[:], anonymousName, outerIVIV, true)
 	if err != nil {
 		return nil, report, err
 	}
@@ -362,8 +418,8 @@ func buildC1F2SINFFromUnwrapped(blob []byte, outer []sinfAtom, outerIVIV, outerR
 
 	userBytes := make([]byte, 4)
 	keyBytes := make([]byte, 4)
-	binary.BigEndian.PutUint32(userBytes, C1F2SelectorUser)
-	binary.BigEndian.PutUint32(keyBytes, C1F2SelectorKey)
+	binary.BigEndian.PutUint32(userBytes, target.selector.User)
+	binary.BigEndian.PutUint32(keyBytes, target.selector.Key)
 
 	var scheme []byte
 	scheme = append(scheme, macOSSINFAtom("user", userBytes)...)
@@ -382,20 +438,21 @@ func buildC1F2SINFFromUnwrapped(blob []byte, outer []sinfAtom, outerIVIV, outerR
 		rootPayload = append(rootPayload, macOSSINFAtom(field.typ, payload)...)
 	}
 	result := macOSSINFAtom("sinf", rootPayload)
-	verified, err := verifyC1F2SINF(result)
+	verified, err := verifyPermasignSINF(result, target)
 	defer verified.zero()
 	if err != nil {
 		clear(result)
-		return nil, report, fmt.Errorf("verify c1f2 SINF: %w", err)
+		return nil, report, fmt.Errorf("verify %s SINF: %w", target.name, err)
 	}
 	if verified != unwrapped {
 		clear(result)
-		return nil, report, fmt.Errorf("c1f2 SINF altered inner private key material")
+		return nil, report, fmt.Errorf("%s SINF altered inner private key material", target.name)
 	}
 	report = C1F2SINFRecordReport{
 		OriginalSelector:            originalSelector.Identifier(),
-		TargetSelector:              C1F2Selector().Identifier(),
-		AlreadyC1F2:                 alreadyC1F2,
+		TargetSelector:              target.selector.Identifier(),
+		AlreadyC1F2:                 alreadyTarget && target.selector == C1F2Selector(),
+		AlreadyTarget:               alreadyTarget,
 		InputBytes:                  len(blob),
 		OutputBytes:                 len(result),
 		OriginalMode:                originalMode,
@@ -406,7 +463,7 @@ func buildC1F2SINFFromUnwrapped(blob []byte, outer []sinfAtom, outerIVIV, outerR
 	return result, report, nil
 }
 
-func repersonalizeC1F2SINF(blob []byte, credential []byte, packs [][]byte) ([]byte, C1F2SINFRecordReport, error) {
+func repersonalizePermasignSINF(blob []byte, target permasignTarget, credential []byte, packs [][]byte) ([]byte, C1F2SINFRecordReport, error) {
 	var report C1F2SINFRecordReport
 	roots, err := sinfAtoms(blob, 0, len(blob))
 	if err != nil {
@@ -454,11 +511,11 @@ func repersonalizeC1F2SINF(blob []byte, credential []byte, packs [][]byte) ([]by
 		return nil, report, fmt.Errorf("SINF has unsupported IV or buyer name geometry")
 	}
 
-	// Fast path: already wrapped under c1f2 (works even without an enrollment model).
-	if selector == C1F2Selector() {
-		if existing, verifyErr := verifyC1F2SINF(blob); verifyErr == nil {
+	// Fast path: already wrapped under target (works even without an enrollment model).
+	if selector == target.selector {
+		if existing, verifyErr := verifyPermasignSINF(blob, target); verifyErr == nil {
 			defer existing.zero()
-			return buildC1F2SINFFromUnwrapped(blob, outer, values["iviv"], values["righ"], existing, selector, true)
+			return buildPermasignSINFFromUnwrapped(blob, outer, values["iviv"], values["righ"], existing, target, selector, true)
 		}
 	}
 
@@ -468,7 +525,15 @@ func repersonalizeC1F2SINF(blob []byte, credential []byte, packs [][]byte) ([]by
 		if unwrapErr != nil {
 			return nil, report, unwrapErr
 		}
-		return buildC1F2SINFFromUnwrapped(blob, outer, values["iviv"], values["righ"], unwrapped, selector, false)
+		return buildPermasignSINFFromUnwrapped(blob, outer, values["iviv"], values["righ"], unwrapped, target, selector, false)
+	}
+
+	// Built-in shared credentials (c1f2 ⇄ a775 cross-conversion without an enrollment model).
+	for _, builtin := range []permasignTarget{c1f2PermasignTarget, a775PermasignTarget} {
+		if unwrapped, unwrapErr := unwrapSINFWithCredential(blob, values["righ"], values["name"], values["iviv"], values["priv"], builtin.credential[:]); unwrapErr == nil {
+			defer unwrapped.zero()
+			return buildPermasignSINFFromUnwrapped(blob, outer, values["iviv"], values["righ"], unwrapped, target, selector, false)
+		}
 	}
 
 	if len(packs) == 0 {
@@ -524,12 +589,16 @@ func repersonalizeC1F2SINF(blob []byte, credential []byte, packs [][]byte) ([]by
 		selected = &copyCandidate
 	}
 	if selected != nil {
-		return buildC1F2SINFFromUnwrapped(blob, outer, values["iviv"], values["righ"], *selected, selector, false)
+		return buildPermasignSINFFromUnwrapped(blob, outer, values["iviv"], values["righ"], *selected, target, selector, false)
 	}
 	if matching == 0 {
 		return nil, report, fmt.Errorf("no enrollment model matches SINF selector %s", selector.Identifier())
 	}
 	return nil, report, fmt.Errorf("matching enrollment model could not decode SINF selector %s: %w", selector.Identifier(), lastErr)
+}
+
+func repersonalizeC1F2SINF(blob []byte, credential []byte, packs [][]byte) ([]byte, C1F2SINFRecordReport, error) {
+	return repersonalizePermasignSINF(blob, c1f2PermasignTarget, credential, packs)
 }
 
 func validateC1F2PreparePaths(options C1F2PrepareOptions) (C1F2PrepareOptions, error) {
@@ -598,11 +667,15 @@ func validateC1F2PreparePaths(options C1F2PrepareOptions) (C1F2PrepareOptions, e
 	return options, nil
 }
 
-// PrepareC1F2IPA re-personalizes every SINF record in an IPA under the 3u
-// AirFair c1f2 credential (selector e3cfae50:00000002, Anonymous) while keeping
-// all Mach-O binaries and Apple code signatures byte-identical.
+// PrepareC1F2IPA re-personalizes every SINF record in an IPA under the selected
+// AirFair shared credential (3u c1f2 e3cfae50:00000002 or i4 a775 a775eea7:00000005,
+// Anonymous) while keeping all Mach-O binaries and Apple code signatures byte-identical.
 func PrepareC1F2IPA(options C1F2PrepareOptions) (C1F2PrepareResult, error) {
 	var result C1F2PrepareResult
+	target, err := resolvePermasignTarget(options.TargetProfile)
+	if err != nil {
+		return result, err
+	}
 	emit := func(phase, message string, completed, total int) {
 		if options.Progress != nil {
 			options.Progress(OperationProgress{
@@ -614,7 +687,7 @@ func PrepareC1F2IPA(options C1F2PrepareOptions) (C1F2PrepareResult, error) {
 		}
 	}
 	emit("stage", "正在校验输入 IPA 与模型", 0, 0)
-	options, err := validateC1F2PreparePaths(options)
+	options, err = validateC1F2PreparePaths(options)
 	if err != nil {
 		return result, err
 	}
@@ -689,7 +762,7 @@ func PrepareC1F2IPA(options C1F2PrepareOptions) (C1F2PrepareResult, error) {
 		if readErr != nil {
 			return result, readErr
 		}
-		converted, report, convertErr := repersonalizeC1F2SINF(blob, credential, packs)
+		converted, report, convertErr := repersonalizePermasignSINF(blob, target, credential, packs)
 		clear(blob)
 		if convertErr != nil {
 			return result, fmt.Errorf("convert %s: %w", file.Name, convertErr)
@@ -702,11 +775,11 @@ func PrepareC1F2IPA(options C1F2PrepareOptions) (C1F2PrepareResult, error) {
 		return result, fmt.Errorf("IPA contains no SINF records (decrypted IPAs without SINF cannot be permasigned via FairPlay)")
 	}
 
-	emit("stage", "正在写入 c1f2 永久签名 IPA", 0, 0)
+	emit("stage", fmt.Sprintf("正在写入 %s 永久签名 IPA", target.name), 0, 0)
 	if err := os.MkdirAll(filepath.Dir(options.OutputPath), 0o700); err != nil {
 		return result, err
 	}
-	temporary, err := os.CreateTemp(filepath.Dir(options.OutputPath), ".unfairplay-c1f2-*.ipa")
+	temporary, err := os.CreateTemp(filepath.Dir(options.OutputPath), fmt.Sprintf(".unfairplay-%s-*.ipa", target.name))
 	if err != nil {
 		return result, err
 	}
@@ -771,7 +844,8 @@ func PrepareC1F2IPA(options C1F2PrepareOptions) (C1F2PrepareResult, error) {
 		OutputPath:            options.OutputPath,
 		InputSHA256:           inputHash,
 		OutputSHA256:          outputHash,
-		TargetSelector:        C1F2Selector().Identifier(),
+		TargetProfile:         target.name,
+		TargetSelector:        target.selector.Identifier(),
 		ITunesMetadataRemoved: metadataRemoved,
 		Records:               reports,
 		MachOModified:         false,

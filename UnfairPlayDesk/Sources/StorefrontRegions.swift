@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 enum StorefrontRegions {
     struct Region: Identifiable {
@@ -33,9 +34,11 @@ enum StorefrontRegions {
     private static let regionsByIdentifier = Dictionary(uniqueKeysWithValues: all.flatMap { region in
         region.codes.map { ($0, region) }
     })
-    private static let dynamicLock = NSLock()
-    private static var dynamicByStorefrontID: [String: Region] = [:]
-    private static var dynamicByCode: [String: Region] = [:]
+    private struct DynamicRegions: Sendable {
+        var storefronts: [String: Region] = [:]
+        var countries: [String: Region] = [:]
+    }
+    private static let dynamic = OSAllocatedUnfairLock(initialState: DynamicRegions())
 
     static func normalizedStorefrontID(_ storeFront: String?) -> String? {
         guard let raw = (storeFront ?? "").split(whereSeparator: { $0 == "," || $0 == "-" }).first?
@@ -70,27 +73,24 @@ enum StorefrontRegions {
         var names = [name] + (base?.names ?? localized) + (additionalNames[code] ?? [])
         for extra in [code, sfID] where !names.contains(extra) { names.append(extra) }
         let region = Region(id: code, name: name, codes: codes, names: names)
-        dynamicLock.withLock {
-            dynamicByStorefrontID[sfID] = region
+        dynamic.withLock { regions in
+            regions.storefronts[sfID] = region
             if regionsByCode[code] == nil {
-                dynamicByCode[code] = region
+                regions.countries[code] = region
             }
         }
     }
 
     #if DESK_TESTING
     static func resetDynamicForTesting() {
-        dynamicLock.withLock {
-            dynamicByStorefrontID.removeAll()
-            dynamicByCode.removeAll()
-        }
+        dynamic.withLock { $0 = DynamicRegions() }
     }
     #endif
 
     static func name(for code: String) -> String {
         let key = code.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         if let region = regionsByCode[key] { return region.name }
-        if let dynamic = dynamicLock.withLock({ dynamicByCode[key] }) { return dynamic.name }
+        if let region = dynamic.withLock({ $0.countries[key] }) { return region.name }
         if validCountryCode(key) != nil {
             return displayNames[key] ?? chinese.localizedString(forRegionCode: key) ?? key
         }
@@ -105,12 +105,12 @@ enum StorefrontRegions {
         let id = (storeFront ?? "").split(whereSeparator: { $0 == "," || $0 == "-" }).first?
             .trimmingCharacters(in: .whitespacesAndNewlines).uppercased() ?? ""
         if let known = regionsByIdentifier[id]?.id { return known }
-        return dynamicLock.withLock { dynamicByStorefrontID[id]?.id }
+        return dynamic.withLock { $0.storefronts[id]?.id }
     }
 
     static func defaultOrder(current: String) -> [Region] {
         let pinned = common.contains(current) ? common : common + [current]
-        let extras = dynamicLock.withLock { Array(dynamicByCode.values) }
+        let extras = dynamic.withLock { Array($0.countries.values) }
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         let combined = all + extras
         let byCode = Dictionary(uniqueKeysWithValues: combined.map { ($0.id, $0) })
@@ -121,10 +121,10 @@ enum StorefrontRegions {
         let query = normalized(input)
         guard !query.isEmpty else { return [] }
         let upper = query.uppercased()
-        if let exact = regionsByIdentifier[upper] ?? dynamicLock.withLock({ dynamicByStorefrontID[upper] ?? dynamicByCode[upper] }) {
+        if let exact = regionsByIdentifier[upper] ?? dynamic.withLock({ $0.storefronts[upper] ?? $0.countries[upper] }) {
             return [exact]
         }
-        let extras = dynamicLock.withLock { Array(dynamicByCode.values) }
+        let extras = dynamic.withLock { Array($0.countries.values) }
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         let combined = all + extras
         let exactNames = combined.filter { $0.names.contains { normalized($0) == query } }

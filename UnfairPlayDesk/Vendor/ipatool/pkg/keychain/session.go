@@ -40,6 +40,8 @@ type session struct {
 	desktopErr error
 	loaded     bool
 	revoked    bool
+	pending    *sessionData
+	original   os.FileInfo
 }
 
 // AtomicUpdater mutates an existing value under a single exclusive session lock
@@ -137,6 +139,9 @@ func (s *session) load(create bool) (sessionData, error) {
 	if s.revoked {
 		return sessionData{}, errors.New("account session was cleared; sign in again")
 	}
+	if s.pending != nil {
+		return *s.pending, nil
+	}
 	encoded, err := os.ReadFile(filepath.Join(s.directory, sessionFilename))
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return sessionData{}, fmt.Errorf("read encrypted account session: %w", err)
@@ -155,11 +160,15 @@ func (s *session) load(create bool) (sessionData, error) {
 		return sessionData{}, err
 	}
 	s.loaded = true
+	changed := stripAccountPassword(&data)
 	if !data.LegacyCleaned {
 		if err := s.cleanLegacy(); err != nil {
 			return sessionData{}, err
 		}
 		data.LegacyCleaned = true
+		changed = true
+	}
+	if changed {
 		if err := s.save(data); err != nil {
 			return sessionData{}, err
 		}
@@ -219,6 +228,7 @@ func (s *session) migrate(create bool) (sessionData, error) {
 	if !create && len(data.Values) == 0 {
 		return data, nil
 	}
+	stripAccountPassword(&data)
 	if err := s.loadMaster(true); err != nil {
 		return sessionData{}, err
 	}
@@ -269,6 +279,10 @@ func (s *session) decode(encoded []byte) (sessionData, error) {
 }
 
 func (s *session) save(data sessionData) error {
+	if s.pending != nil {
+		*s.pending = data
+		return nil
+	}
 	plaintext, err := json.Marshal(data)
 	if err != nil {
 		return err

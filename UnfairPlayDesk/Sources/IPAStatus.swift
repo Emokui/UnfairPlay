@@ -1,4 +1,5 @@
 import Foundation
+import os
 import AppKit
 import ImageIO
 
@@ -16,6 +17,7 @@ enum IPAEncryptionStatus: String, Decodable, CaseIterable {
 
 struct IPAMetadata: Decodable {
     static let c1f2SelectorID = "e3cfae50:00000002"
+    static let a775SelectorID = "a775eea7:00000005"
     var path: String
     let status: IPAEncryptionStatus
     let name: String?
@@ -29,9 +31,29 @@ struct IPAMetadata: Decodable {
     var isC1F2Personalized: Bool {
         status != .clear && selectorScanComplete == true && Set(selectorIDs ?? []) == [Self.c1f2SelectorID]
     }
+    var isA775Personalized: Bool {
+        status != .clear && selectorScanComplete == true && Set(selectorIDs ?? []) == [Self.a775SelectorID]
+    }
+    var isPermasignPersonalized: Bool {
+        isA775Personalized || isC1F2Personalized
+    }
+    var permasignProfileTag: String? {
+        if isA775Personalized { return "a775" }
+        if isC1F2Personalized { return "c1f2" }
+        return nil
+    }
     enum CodingKeys: String, CodingKey {
         case path, status, name, version, build, bytes, icon
         case bundleID = "bundle_id", selectorIDs = "selector_ids", selectorScanComplete = "selector_scan_complete"
+    }
+}
+
+// A path can be reused between scans. An action may only consume metadata
+// for the exact file version the user selected.
+extension Dictionary where Key == URL, Value == IPAStatusEntry {
+    func pinnedEntry(for file: URL, stamp: Core.FileStamp?) -> IPAStatusEntry? {
+        guard let entry = self[file.standardizedFileURL], entry.matchesPinned(stamp) else { return nil }
+        return entry
     }
 }
 
@@ -40,6 +62,12 @@ struct IPAStatusEntry {
     let metadata: IPAMetadata
     let icon: NSImage?
     var status: IPAEncryptionStatus { metadata.status }
+
+    func downloadOrigin(for file: URL, downloads: [DownloadedIPA], profiles: [Profile]) -> String? {
+        guard let source = downloads.first(where: { $0.url.standardizedFileURL == file && $0.matchesDownload(stamp) }),
+              let id = source.accountID else { return nil }
+        return "下载档案 · " + (profiles.first { $0.id == id }?.name ?? "已删除档案")
+    }
 
     func saved(at url: URL, stamp: Core.FileStamp) -> Self {
         var metadata = metadata
@@ -54,8 +82,10 @@ struct IPAStatusEntry {
 }
 
 struct IPAModelHint {
+    enum Match { case unconfirmed, matched, missing, partial }
     let text: String
     var account: UUID?
+    var match: Match = .unconfirmed
 
     static func resolve(_ metadata: IPAMetadata, profiles: [Profile], selected: UUID?,
                         selectors: [UUID: Set<String>], states: [UUID: ModelCheckState]) -> Self? {
@@ -64,14 +94,17 @@ struct IPAModelHint {
         guard metadata.selectorScanComplete == true, !required.isEmpty else {
             return Self(text: "许可信息未确认")
         }
+        if metadata.isA775Personalized {
+            return Self(text: "i4 永久签名 (a775)")
+        }
         if metadata.isC1F2Personalized {
             return Self(text: "3u 永久签名 (c1f2)")
         }
-        let active = profiles.filter { $0.deletionPending != true }
+        let active = profiles.filter { !$0.isDeletingInProgress }
         let candidates = active.filter { states[$0.id] == .valid && required.isSubset(of: selectors[$0.id] ?? []) }
         if let profile = candidates.first(where: { $0.id == selected }) ?? candidates.first {
             return Self(text: profile.id == selected ? "当前档案模型匹配" : "匹配模型 · \(profile.name)",
-                        account: profile.id == selected ? nil : profile.id)
+                        account: profile.id == selected ? nil : profile.id, match: .matched)
         }
         if active.contains(where: { states[$0.id] == nil || states[$0.id] == .checking }) {
             return Self(text: "正在校验模型…")
@@ -80,38 +113,43 @@ struct IPAModelHint {
             return Self(text: "模型关联待确认")
         }
         let partial = active.contains { !(selectors[$0.id] ?? []).isDisjoint(with: required) }
-        return Self(text: partial ? "部分许可匹配" : "尚未找到匹配模型")
+        return Self(text: partial ? "部分许可匹配" : "尚未找到匹配模型", match: partial ? .partial : .missing)
     }
 }
 
 enum IPAStatusScanner {
-    private final class ScanProcess: @unchecked Sendable {
-        private let lock = NSLock()
-        private var running: Process?
-        private var cancelled = false
+    private final class ScanProcess: Sendable {
+        private struct State: Sendable {
+            var running: Process?
+            var cancelled = false
+        }
+        private let state = OSAllocatedUnfairLock(initialState: State())
 
         func start(_ process: Process) throws -> Bool {
-            try lock.withLock {
-                guard !cancelled else { return false }
+            try state.withLock {
+                guard !$0.cancelled else { return false }
                 try process.run()
-                running = process
+                $0.running = process
                 return true
             }
         }
 
         func finished() {
-            lock.withLock { running = nil }
+            state.withLock { $0.running = nil }
         }
 
         func cancel() {
-            lock.withLock {
-                cancelled = true
-                if let running, running.isRunning { running.terminate() }
+            state.withLock {
+                $0.cancelled = true
+                if let running = $0.running, running.isRunning { running.terminate() }
             }
         }
     }
 
     static func read(_ files: [URL], cached: [URL: IPAStatusEntry]) async -> [URL: IPAStatusEntry] {
+        #if DESK_NATIVE_TRASH
+        return [:]
+        #else
         guard !files.isEmpty else { return [:] }
         guard (try? await Core.bundleVerification.value) != nil,
               let tools = Bundle.main.resourceURL?.appendingPathComponent("Tools") else { return [:] }
@@ -151,6 +189,7 @@ enum IPAStatusScanner {
             work.cancel()
             scan.cancel()
         }
+        #endif
     }
 
     private static func thumbnail(_ data: Data) -> NSImage? {

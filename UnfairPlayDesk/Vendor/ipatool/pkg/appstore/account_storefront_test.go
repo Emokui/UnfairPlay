@@ -51,7 +51,7 @@ var _ = Describe("Account storefront recovery & terms detection", func() {
 		loginClient = http.NewMockClient[loginResult](ctrl)
 		hardware := machine.NewMockMachine(ctrl)
 		hardware.EXPECT().MacAddress().Return("00:01:02:03:04:05", nil).AnyTimes()
-		account = Account{Email: "user@example.com", DirectoryServicesID: "123456", StoreFront: "143441-1,34", PasswordToken: "old-token", Password: "password", Pod: "30", Name: "Test User"}
+		account = Account{Email: "user@example.com", DirectoryServicesID: "123456", StoreFront: "143441-1,34", PasswordToken: "old-token", Pod: "30", Name: "Test User"}
 		data, err := json.Marshal(account)
 		Expect(err).NotTo(HaveOccurred())
 		chain = &storefrontTestKeychain{data: data}
@@ -114,7 +114,7 @@ var _ = Describe("Account storefront recovery & terms detection", func() {
 			Data:    loginResult{PasswordToken: "new-token", DirectoryServicesID: account.DirectoryServicesID},
 		}, nil)
 		refreshed := &appstore{keychain: chain, loginClient: loginClient, purchaseClient: client, machine: store.machine}
-		acc, err := refreshed.login(account.Email, account.Password, "", "000102030405", testAuthEndpoint, &stubActionSigner{})
+		acc, err := refreshed.login(account.Email, "password", "", "000102030405", testAuthEndpoint, &stubActionSigner{})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(acc.StoreFront).To(Equal("143462-1,34"))
 		Expect(acc.PasswordToken).To(Equal("new-token"))

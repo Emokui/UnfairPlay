@@ -92,7 +92,7 @@ type mcpPurchaseOutput struct {
 	Success      bool   `json:"success"`
 }
 
-// withMCPAccount refreshes expired tokens using the saved credentials, as the CLI does.
+// Reauthentication needs interactive input when there is no in-memory password.
 // Authentication and account details are never included in tool results.
 func withMCPAccount[Out any](ctx context.Context, store appstore.AppStore, operation func(appstore.Account) (Out, error)) (Out, error) {
 	var zero Out
@@ -111,6 +111,9 @@ func withMCPAccount[Out any](ctx context.Context, store appstore.AppStore, opera
 		return zero, fmt.Errorf("tool call canceled: %w", err)
 	}
 
+	if info.Account.Password == "" {
+		return zero, errors.New("session expired; run 'ipatool auth login' outside MCP")
+	}
 	login, err := store.Login(appstore.LoginInput{Email: info.Account.Email, Password: info.Account.Password})
 	if err != nil {
 		return zero, fmt.Errorf("session refresh failed; run 'ipatool auth login' outside MCP: %w", err)

@@ -424,21 +424,47 @@ func newConvertIPAMacOSCommand() *cobra.Command {
 }
 
 type convertIPAC1F2Options struct {
-	Input, Output, Credential, Model string
-	KeepITunesMetadata, Force        bool
+	Input, Output, Credential, Model, Target string
+	KeepITunesMetadata, Force                bool
+}
+
+func stripPermasignSuffix(stem string) string {
+	lower := strings.ToLower(stem)
+	for _, suffix := range []string{".c1f2", ".a775"} {
+		if strings.HasSuffix(lower, suffix) {
+			return stem[:len(stem)-len(suffix)]
+		}
+	}
+	return stem
 }
 
 func newConvertIPAC1F2Command() *cobra.Command {
 	var options convertIPAC1F2Options
 	command := &cobra.Command{
-		Use:   "convert-ipa-c1f2",
-		Short: "Re-personalize an encrypted IPA to the 3u AirFair c1f2 keybag profile",
-		RunE: func(_ *cobra.Command, _ []string) error {
+		Use:     "convert-ipa-c1f2",
+		Aliases: []string{"convert-ipa-a775", "convert-ipa-permasign"},
+		Short:   "Re-personalize an encrypted IPA to an AirFair keybag profile (3u c1f2 or i4 a775)",
+		RunE: func(cmd *cobra.Command, _ []string) error {
 			if !strings.EqualFold(filepath.Ext(options.Input), ".ipa") {
 				return errors.New("input must be an IPA")
 			}
 			if options.Credential != "" && options.Model != "" {
 				return errors.New("pass either --credential or --model, not both")
+			}
+			targetProfile := strings.ToLower(strings.TrimSpace(options.Target))
+			if !cmd.Flags().Changed("target") && cmd.CalledAs() == "convert-ipa-a775" {
+				targetProfile = fairplay.PermasignProfileA775
+			}
+			var extTag string
+			switch targetProfile {
+			case "", "c1f2", "3u", "threeu":
+				targetProfile = fairplay.PermasignProfileC1F2
+				extTag = "c1f2"
+			case "a775", "i4":
+				targetProfile = fairplay.PermasignProfileA775
+				extTag = "a775"
+			default:
+				return fmt.Errorf("unsupported --target %q (expected a775/i4 or c1f2/3u)", options.Target)
 			}
 			if options.Credential == "" && options.Model != "" {
 				modelPath, err := selectedModelPath(options.Model)
@@ -451,15 +477,16 @@ func newConvertIPAC1F2Command() *cobra.Command {
 					options.Model = modelPath
 				}
 			}
-			stem := strings.TrimSuffix(options.Input, filepath.Ext(options.Input))
+			stem := stripPermasignSuffix(strings.TrimSuffix(options.Input, filepath.Ext(options.Input)))
 			if options.Output == "" {
-				options.Output = stem + ".c1f2.ipa"
+				options.Output = stem + "." + extTag + ".ipa"
 			}
 			result, err := fairplay.PrepareC1F2IPA(fairplay.C1F2PrepareOptions{
 				InputPath:          options.Input,
 				OutputPath:         options.Output,
 				CredentialPath:     options.Credential,
 				ModelPath:          options.Model,
+				TargetProfile:      targetProfile,
 				KeepITunesMetadata: options.KeepITunesMetadata,
 				Force:              options.Force,
 				Progress:           printOperationProgress,
@@ -472,7 +499,8 @@ func newConvertIPAC1F2Command() *cobra.Command {
 	}
 	flags := command.Flags()
 	flags.StringVar(&options.Input, "input", "", "Personalized encrypted IPA")
-	flags.StringVar(&options.Output, "output", "", "Re-personalized c1f2 IPA path")
+	flags.StringVar(&options.Output, "output", "", "Re-personalized AirFair IPA path")
+	flags.StringVar(&options.Target, "target", "c1f2", "Target AirFair keybag profile (a775/i4 or c1f2/3u)")
 	flags.StringVar(&options.Model, "model", "", "Private enrollment model file or directory")
 	flags.StringVar(&options.Credential, "credential", "", "Private 16-byte source account credential instead of a model")
 	flags.BoolVar(&options.KeepITunesMetadata, "keep-itunes-metadata", false, "Retain root iTunesMetadata.plist instead of stripping account metadata")

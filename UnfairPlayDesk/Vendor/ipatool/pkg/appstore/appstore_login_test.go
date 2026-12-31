@@ -430,13 +430,13 @@ var _ = Describe("AppStore (Login)", func() {
 								Name:                fmt.Sprintf("%s %s", testFirstName, testLastName),
 								Email:               testEmail,
 								PasswordToken:       testPasswordToken,
-								Password:            testPassword,
 								DirectoryServicesID: testDirectoryServicesID,
 								StoreFront:          testStoreFront,
 								Pod:                 testPod,
 							}
 
 							var got Account
+							Expect(string(data)).NotTo(ContainSubstring("\"password\":"))
 							Expect(json.Unmarshal(data, &got)).To(Succeed())
 							Expect(got).To(Equal(want))
 						}).

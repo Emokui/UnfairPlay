@@ -2,11 +2,14 @@ package cmd
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/majd/ipatool/v2/pkg/appstore"
+	"github.com/majd/ipatool/v2/pkg/keychain"
 	"github.com/spf13/cobra"
 )
 
@@ -27,11 +30,15 @@ func authCmd() *cobra.Command {
 
 func loginCmd() *cobra.Command {
 	var email, password, authCode string
+	var deskConfirm bool
 
 	cmd := &cobra.Command{
 		Use:   "login",
 		Short: "Login to the App Store",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if deskConfirm != (deskSessionFD == 3) {
+				return errors.New("desktop login requires profile confirmation")
+			}
 			interactive := cmd.Context().Value(interactiveKey).(bool)
 
 			if email == "" && !interactive {
@@ -60,7 +67,7 @@ func loginCmd() *cobra.Command {
 
 			dependencies.Logger.Log().Msg("正在准备本地认证；首次需要更新组件，完成后自动复用缓存")
 
-			output, err := runInteractiveLogin(cmd.Context(), dependencies.AppStore, email, password, authCode, interactive)
+			output, err := guardedLogin(cmd.Context(), dependencies.AppStore, email, password, authCode, interactive, confirmDesktopIdentity)
 			if err != nil {
 				return err
 			}
@@ -80,8 +87,65 @@ func loginCmd() *cobra.Command {
 	cmd.Flags().StringVarP(&email, "email", "e", "", "Apple ID email address or phone number (required)")
 	cmd.Flags().StringVarP(&password, "password", "p", "", "password for the Apple ID (required)")
 	cmd.Flags().StringVar(&authCode, "auth-code", "", "2FA code for the Apple ID")
+	cmd.Flags().BoolVar(&deskConfirm, "desk-confirm-login", false, "wait for profile binding before saving credentials")
+	_ = cmd.Flags().MarkHidden("desk-confirm-login")
 
 	return cmd
+}
+
+func confirmDesktopIdentity(account appstore.Account) error {
+	// A unique response prevents a delayed credential or verification reply from
+	// approving the wrong login. No credential is sent to the desktop here.
+	challenge := rand.Text()
+	logAccountSessionFields(dependencies.Logger.Log(), dependencies.AppStore, account).
+		Str("loginReady", challenge).Send()
+	reply, err := readLine(os.Stdin)
+	if err != nil || reply != "commit-"+challenge {
+		return errors.New("desktop rejected login identity")
+	}
+	return nil
+}
+
+func guardedLogin(ctx context.Context, store appstore.AppStore, email, password, code string, interactive bool, confirm func(appstore.Account) error) (appstore.LoginOutput, error) {
+	if deskSessionFD != 3 {
+		return runInteractiveLogin(ctx, store, email, password, code, interactive)
+	}
+	session, ok := dependencies.Keychain.(keychain.LoginSession)
+	jar, jarOK := dependencies.CookieJar.(*sessionCookieJar)
+	if !ok || !jarOK {
+		return appstore.LoginOutput{}, errors.New("desktop session cannot stage login")
+	}
+	if err := session.BeginLogin(); err != nil {
+		return appstore.LoginOutput{}, err
+	}
+	jar.mu.Lock()
+	jar.pendingLogin = true
+	jar.mu.Unlock()
+	// On rejection, leave the in-memory jar unsavable until the command exits.
+	result, err := runInteractiveLogin(ctx, store, email, password, code, interactive)
+	if err == nil {
+		err = confirm(result.Account)
+	}
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		return appstore.LoginOutput{}, errors.Join(err, session.FinishLogin(false))
+	}
+	if err = session.FinishLogin(true); err != nil {
+		return appstore.LoginOutput{}, fmt.Errorf("commit desktop login: %w", err)
+	}
+	// The profile must follow the already persisted identity even if saving cookies fails.
+	if dependencies.Logger != nil {
+		dependencies.Logger.Log().Bool("loginCommitted", true).Send()
+	}
+	jar.mu.Lock()
+	jar.pendingLogin = false
+	jar.mu.Unlock()
+	if err = jar.Save(); err != nil {
+		return appstore.LoginOutput{}, fmt.Errorf("save desktop cookies: %w", err)
+	}
+	return result, nil
 }
 
 func runInteractiveLogin(ctx context.Context, store appstore.AppStore, email, password, authCode string, interactive bool) (appstore.LoginOutput, error) {

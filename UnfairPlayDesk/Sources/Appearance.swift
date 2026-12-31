@@ -96,6 +96,95 @@ enum DeskAppearance {
     }
 }
 
+// Keep a stable hit area at the trailing edge, disjoint from row buttons inside content.
+struct AccountScrollList<Content: View>: View {
+    private static var gutterWidth: CGFloat { 14 }
+    @ViewBuilder let content: () -> Content
+    @Namespace private var contentID
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ViewState private var frame: CGRect?
+    @ViewState private var moving = false
+    @ViewState private var hovering = false
+    @ViewState private var hideTask: Task<Void, Never>?
+    @GestureState private var grabOffset: CGFloat? = nil
+
+    static func thumb(content: CGRect, visible: CGFloat) -> CGRect? {
+        guard visible > 0, content.height > visible + 0.5 else { return nil }
+        let height = min(visible, max(22, visible * visible / content.height))
+        let progress = min(1, max(0, -content.minY / (content.height - visible)))
+        return CGRect(x: 0, y: progress * (visible - height), width: 6, height: height)
+    }
+
+    static func grab(at y: CGFloat, in thumb: CGRect) -> CGFloat {
+        (thumb.minY...thumb.maxY).contains(y) ? y - thumb.minY : thumb.height / 2
+    }
+
+    static func progress(at y: CGFloat, grab: CGFloat, height: CGFloat, visible: CGFloat) -> CGFloat {
+        guard visible > height else { return 0 }
+        return min(1, max(0, (y - grab) / (visible - height)))
+    }
+
+    var body: some View {
+        ScrollViewReader { reader in
+            ScrollView(.vertical, showsIndicators: false) {
+                content()
+                    .padding(.trailing, Self.gutterWidth)
+                    .id(contentID)
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .scrollView(axis: .vertical)) } action: { next in
+                        if let frame, frame.minY != next.minY {
+                            if !moving { moving = true }
+                            hideTask?.cancel()
+                            hideTask = Task { @MainActor in
+                                do { try await Task.sleep(for: .milliseconds(550)) } catch { return }
+                                moving = false
+                            }
+                        }
+                        frame = next
+                    }
+            }
+            .scrollIndicators(.never)
+            .overlay(alignment: .trailing) {
+                GeometryReader { proxy in
+                    let visible = proxy.size.height
+                    if let frame, let thumb = Self.thumb(content: frame, visible: visible) {
+                        let active = hovering || grabOffset != nil
+                        let show = active || moving
+                        ZStack(alignment: .topTrailing) {
+                            Color.clear
+                            Capsule().fill(.secondary.opacity(active ? 0.82 : 0.60))
+                                .frame(width: active ? 8 : thumb.width, height: thumb.height)
+                                .padding(.trailing, 1)
+                                .offset(y: thumb.minY)
+                                .opacity(show ? 1 : 0)
+                                .animation(reduceMotion ? nil : .easeOut(duration: show ? 0.08 : 0.2), value: show)
+                        }
+                        .contentShape(Rectangle())
+                        .onHover { hovering = $0 }
+                        .gesture(DragGesture(minimumDistance: 0)
+                            .updating($grabOffset) { value, offset, _ in
+                                if offset == nil { offset = Self.grab(at: value.startLocation.y, in: thumb) }
+                            }
+                            .onChanged { value in
+                                let grab = grabOffset ?? Self.grab(at: value.startLocation.y, in: thumb)
+                                let y = Self.progress(at: value.location.y, grab: grab, height: thumb.height, visible: visible)
+                                // Align the same fraction of the full content and viewport.
+                                reader.scrollTo(contentID, anchor: UnitPoint(x: 0.5, y: y))
+                            })
+                    }
+                }
+                .frame(width: Self.gutterWidth)
+                .accessibilityHidden(true)
+            }
+        }
+        .onDisappear {
+            hideTask?.cancel()
+            hideTask = nil
+            moving = false
+            hovering = false
+        }
+    }
+}
+
 struct DeskSheetHeader: View {
     let symbol: String
     let title: String

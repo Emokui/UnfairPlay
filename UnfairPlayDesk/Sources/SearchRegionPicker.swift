@@ -60,6 +60,7 @@ struct SearchRegionPicker: View {
             HStack(spacing: 8) {
                 TextField("地区名称或代码", text: $query)
                     .textFieldStyle(.roundedBorder).focused($queryFocused)
+                    .endSearchOnOutsideClick(when: queryFocused) { queryFocused = false }
                     .onSubmit { if let match { choose(match.id) } }
                 Button("选择") { if let match { choose(match.id) } }
                     .controlSize(.small).disabled(match == nil)

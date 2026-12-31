@@ -1,8 +1,70 @@
 import Foundation
 import Darwin
+import os
 
 @main struct DesktopRegression {
+    @MainActor static func historyRemovalRegression(root: URL) async throws {
+        let directory = root.appendingPathComponent("history", isDirectory: true)
+        let mount = directory.appendingPathComponent("offline", isDirectory: true)
+        let manager = FileManager.default
+        try manager.createDirectory(at: mount, withIntermediateDirectories: true)
+        func sample(_ name: String, under folder: URL) throws -> DownloadedIPA {
+            let url = folder.appendingPathComponent(name + ".ipa").standardizedFileURL
+            try Data(UUID().uuidString.utf8).write(to: url, options: .atomic)
+            return DownloadedIPA(url: url, appName: name, stamp: try Core.fileStamp(url)!)
+        }
+
+        let gone = try sample("gone", under: directory)
+        let kept = try sample("kept", under: directory)
+        let replaced = try sample("replaced", under: directory)
+        let offline = try sample("moved", under: mount)
+        let suite = "local.unfairplay.history." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let entries = [gone, kept, replaced, offline]
+        let store = Store(root: root.appendingPathComponent("history-store"), downloadDefaults: defaults)
+        precondition(store.updateDownloads { $0 = entries })
+        try manager.removeItem(at: gone.url)
+        try Data("new contents".utf8).write(to: replaced.url, options: .atomic)
+        try manager.moveItem(at: mount, to: directory.appendingPathComponent("moved"))
+
+        let monitor = IPAReferenceMonitor()
+        let changes: DownloadHistory.Maintenance = await withCheckedContinuation { continuation in
+            monitor.refresh(Set(entries.map { $0.url.standardizedFileURL }), downloads: entries) { _, absent in
+                continuation.resume(returning: absent)
+            }
+        }
+        precondition(changes.removed == [gone.identity])
+        precondition(offline.issue(in: monitor.facts) != nil && replaced.issue(in: monitor.facts) != nil)
+        precondition(kept.issue(in: monitor.facts) == nil)
+        precondition(store.updateDownloads(changes.apply))
+        let expected = [kept, replaced, offline].map(\.identity)
+        precondition(store.downloadHistory.entries.map(\.identity) == expected)
+        precondition(DownloadHistory(defaults: defaults).entries.map(\.identity) == expected)
+        print("PASS  Missing IPA removed from saved history, replacements and inaccessible folders retained")
+
+        let newer = try sample("gone", under: directory)
+        let updated = [newer, kept, replaced]
+        precondition(store.updateDownloads { $0 = updated })
+        let before = defaults.data(forKey: DownloadHistory.key)
+        precondition(store.updateDownloads(changes.apply))
+        precondition(defaults.data(forKey: DownloadHistory.key) == before)
+        precondition(DownloadHistory(defaults: defaults).entries.map(\.identity) == updated.map(\.identity))
+        let transient = IPAReferenceMonitor { _ in
+            [newer.url: .missing, kept.url: .denied, replaced.url: .unavailable]
+        }
+        await withCheckedContinuation { continuation in
+            transient.refresh(Set(updated.map(\.url)), downloads: updated) { facts, absent in
+                precondition(absent.isEmpty && newer.issue(in: facts) == nil)
+                precondition(facts[kept.url] == .denied && facts[replaced.url] == .unavailable)
+                continuation.resume()
+            }
+        }
+        print("PASS  Transient missing, denied access and re-download at the same path keep their records")
+    }
+
     @MainActor static func main() async throws {
+        setbuf(stdout, nil)
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("desk-ui-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -141,11 +203,37 @@ import Darwin
         print("PASS  Update check keeps last result and distinguishes 503, rate limits and 404")
         try await regression162(root: root, session: session, id: id)
         try await downloadMetadataRegression(root: root)
+        let services = AirFairProvider.allCases
+        precondition(services.map(\.displayName) == ["i4 (a775)", "3uTools (c1f2)"])
+        precondition(services.allSatisfy { $0.serviceTitle.canBeConverted(to: .ascii) })
+        print("PASS  English names for both authorization service choices")
+        for service in services {
+            let other: AirFairProvider = service == .i4 ? .threeU : .i4
+            let cases: [(DeviceAirFairState, String)] = [
+                (.syncedOnDevice, "已授权"), (.unsynced, "待授权"),
+                (.syncedOtherProvider(other), "待授权"), (.unsyncedPreviouslySynced, "待授权"),
+                (.unknown(previouslySynced: false), "授权状态待确认"),
+                (.unknown(previouslySynced: true), "授权状态待确认")
+            ]
+            for (state, title) in cases {
+                precondition(state.badge.rawValue == title)
+                precondition((state.badge == .authorized) == state.isConfirmedSynced)
+                precondition(state.badgeHelp(for: service).contains(service.displayName))
+            }
+            precondition(DeviceAirFairState.syncedOtherProvider(other).badgeHelp(for: service).contains(other.displayName))
+        }
+        print("PASS  Shared badge text keeps the two service states separate, including historical and unknown states")
+        try await historyRemovalRegression(root: root)
+        try await reviewFixes(root: root.appendingPathComponent("review-fixes"))
         try await batchTrashRegression(root: root)
         try await postSaveRegression(root: root)
         try await legacyRewriteRegression(root: root)
         try copyConflictRegression(root: root)
         try offlineCleanupRegression(root: root)
+        try legacyOwnershipRegression(root: root.appendingPathComponent("ownership"))
+        try await loginAndProgressRegression(root: root.appendingPathComponent("login-tests"))
+        try await reviewRegression(root: root.appendingPathComponent("review-regression"))
+        try await concurrencyRegression(root: root.appendingPathComponent("concurrency"))
         if let volume = ProcessInfo.processInfo.environment["DESK_TEST_VOLUME"] {
             let mount = URL(fileURLWithPath: volume, isDirectory: true)
             let target = mount.appendingPathComponent("desk-\(UUID().uuidString).ipa")
@@ -153,15 +241,146 @@ import Darwin
             let source = root.appendingPathComponent("other-volume.ipa")
             let bytes = Data("saved from a different volume".utf8)
             precondition(try! Core.fileStamp(root)!.device != Core.fileStamp(mount)!.device)
-            for _ in 0..<2 {
+            for _ in 0..<8 {
                 try bytes.write(to: source)
-                try Core.OutputTarget(target).commit(source)
+                let published = try Core.OutputTarget(target).publishFile(source)
+                precondition(published.verifiedStamp() != nil)
                 precondition(try! Data(contentsOf: target) == bytes)
                 precondition(try! Core.fileStamp(target)!.mode & 0o777 == 0o600)
                 precondition(!FileManager.default.fileExists(atPath: source.path))
             }
+            let crossStageDir = root.appendingPathComponent("cross-batch-recovery")
+            let crossAltDir = mount.appendingPathComponent("desk-batch-\(UUID().uuidString)")
+            try Core.privateDirectory(crossStageDir)
+            try Core.privateDirectory(crossAltDir)
+            defer { try? FileManager.default.removeItem(at: crossAltDir) }
+            let crossAccount = UUID()
+            let crossInput = crossStageDir.appendingPathComponent("in.ipa")
+            try Data("cross-input".utf8).write(to: crossInput)
+            let crossConflict = try Core.OutputTarget(crossStageDir.appendingPathComponent("out.ipa"))
+            let crossStage = try WorkStage.create(beside: crossConflict.url, root: crossStageDir, accountID: crossAccount)
+            try bytes.write(to: crossStage.ipa)
+            _ = Darwin.chmod(crossStage.ipa.path, 0o600)
+            try Core.writeJSON(["output": ["path": crossStage.ipa.path]], to: crossStage.report)
+            let crossStamp = try Core.fileStamp(crossStage.ipa)!
+            try Data("occupied".utf8).write(to: crossConflict.url)
+            let crossDeferred = Core.DeferredBatchSaveItem(
+                input: crossInput, stage: crossStage, failedTarget: crossConflict,
+                lastError: "conflict", sourceStamp: crossStamp
+            )
+            let crossRecovered = await Core.recoverDeferredBatchSaves(
+                [crossDeferred],
+                resolveTarget: { _, folder, pin in
+                    try Core.OutputTarget(folder.appendingPathComponent("out.ipa"), pinnedParent: pin)
+                },
+                decide: { _ in .chooseDirectory(crossAltDir) },
+                invalid: { err in preconditionFailure("cross-volume batch recovery failed: \(err)") }
+            )
+            let crossFinal = Core.finalizeBatchPublications(
+                crossRecovered.saved.map {
+                    Core.BatchPublicationCandidate(input: $0.item.input, publication: $0.publication,
+                                                   reportData: $0.reportData, reportReadError: $0.reportReadError)
+                },
+                accountID: crossAccount,
+                reportFolder: crossStageDir.appendingPathComponent("Reports/\(crossAccount.uuidString)")
+            )
+            let crossPublishedBytes = try Data(contentsOf: crossAltDir.appendingPathComponent("out.ipa"))
+            precondition(crossRecovered.saved.count == 1 && crossRecovered.failed.isEmpty && crossFinal.archivedReports.count == 1)
+            precondition(crossPublishedBytes == bytes && !FileManager.default.fileExists(atPath: crossStage.directory.path))
             print("PASS  Real EXDEV fallback for new and existing destinations")
         }
+    }
+
+    static func legacyOwnershipRegression(root: URL) throws {
+        let fm = FileManager.default
+        for recycle in [true, false] {
+            let base = root.appendingPathComponent(UUID().uuidString)
+            let a = UUID(), b = UUID()
+            let dir = base.appendingPathComponent("Models/\(a.uuidString)")
+            for id in [a, b] {
+                let folder = base.appendingPathComponent("Models/\(id.uuidString)")
+                try Core.privateDirectory(folder)
+                try Data("shared fixture".utf8).write(to: folder.appendingPathComponent("test.bin"))
+            }
+            let digest = try Core.modelHashes(in: dir).first!
+            let reports = base.appendingPathComponent("Reports")
+            try Core.privateDirectory(reports)
+            let file = reports.appendingPathComponent("unknown.json")
+            try Core.writeJSON(["oracle": ["model_sha256": digest]], to: file)
+            let original = try Data(contentsOf: file)
+            if recycle {
+                try Core.recycleModels(in: dir) { try fm.moveItem(at: $0, to: base.appendingPathComponent("trash")) }
+            } else {
+                try Core.removeAccountData(a, root: base)
+            }
+            // Simulate a fresh launch with only one matching model remaining.
+            try Core.associateLegacyReports(b, root: base)
+            precondition(try! Data(contentsOf: file) == original)
+            let owned = reports.appendingPathComponent("explicit.json")
+            try Core.writeJSON(["account_profile_id": b.uuidString, "oracle": ["model_sha256": digest]], to: owned)
+            try Core.removeAccountData(b, root: base)
+            precondition(try! Data(contentsOf: file) == original)
+            precondition(!fm.fileExists(atPath: owned.path))
+        }
+        print("PASS  Ambiguous reports survive recycle, restart and deletion while explicit ownership still works")
+    }
+
+    @MainActor static func loginAndProgressRegression(root: URL) async throws {
+        let store = Store(root: root, modelTool: URL(fileURLWithPath: "/nonexistent"))
+        let owner = store.add("Owner")!, pending = store.add("Pending")!
+        try store.bindIdentity(owner.id, email: "owner@example.invalid")
+        let job = Runner(verify: {})
+        let line = #"{"level":"info","phase":"download","completed":31000,"total":64000,"message":"正在下载应用"}"# + "\r\n"
+        job.append(#"{"sessionRefr"#)
+        job.append(#"eshed":true,"email":"owner@example.invalid","storeFront":"143465","storeFrontCountry":"CN"}"# + "\r\n")
+        for _ in 0..<55 { job.append(String(repeating: line, count: 50)) }
+        precondition(Core.refreshedSession(in: job.output) == nil)
+        precondition(try! store.bindRefreshedSession(owner.id, refresh: job.sessionRefresh))
+        precondition(store.profiles.first?.storeFrontCountry == "CN")
+        print("PASS  A split account refresh survives 2750 progress lines and log truncation")
+
+        func simulateLogin(_ email: String) async -> Bool {
+            let binder = store.loginBinding(pending.id)
+            let program = """
+            print -r -- '{"loginReady":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","email":"\(email)","storeFront":"143462"}'
+            read -r -t 3 answer || exit 3
+            [[ "$answer" = "commit-ABCDEFGHIJKLMNOPQRSTUVWXYZ" ]] || exit 4
+            print -r -- '{"loginCommitted":true}'
+            print -r -- '{"success":true,"email":"\(email)"}'
+            """
+            return await withCheckedContinuation { continuation in
+                job.launch(URL(fileURLWithPath: "/bin/zsh"), ["-c", program], title: "登录", bindLogin: binder) {
+                    continuation.resume(returning: $0)
+                }
+            }
+        }
+        let duplicate = await simulateLogin("owner@example.invalid")
+        precondition(!duplicate && job.loginBindingError != nil && job.sessionRefresh == nil)
+        precondition(store.selectedProfile?.appleID == nil)
+        let registry = root.appendingPathComponent("profiles.json")
+        let original = try Data(contentsOf: registry)
+        try Data("external change".utf8).write(to: registry)
+        let blocked = await simulateLogin("new@example.invalid")
+        precondition(!blocked && job.loginBindingError != nil && store.selectedProfile?.appleID == nil)
+        try original.write(to: registry)
+        let accepted = await simulateLogin("new@example.invalid")
+        precondition(accepted && job.confirmedLogin == "new@example.invalid" && job.loginBindingError == nil)
+        precondition(store.selectedProfile?.appleID == "new@example.invalid")
+        print("PASS  Desktop approval blocks duplicate identity and failed registry write, then permits valid login")
+
+        let device = "周某的 iPhone"
+        let path = "/Users/fictional/O'Neil-PRIVATE/Example.ipa: I/O error"
+        let clean = TaskDiagnostic.safeDetail(path)
+        precondition(!clean.contains("PRIVATE") && !clean.contains("Example.ipa") && clean.contains("I/O error"))
+        let ok = await withCheckedContinuation { continuation in
+            job.launch(URL(fileURLWithPath: "/bin/zsh"), ["-c", "print -r -- \"$1\"", "report", device],
+                       title: "正在同步“\(device)”", privateNames: [device]) { continuation.resume(returning: $0) }
+        }
+        let diagnostic = job.diagnosticReport(detail: path)
+        precondition(ok && job.output.contains(device) && !diagnostic.contains(device) && !diagnostic.contains("PRIVATE"))
+        let raw = TaskDiagnostic(title: device, tool: "ios-sync").report(detail: "", output: "", secrets: [])
+        precondition(!raw.contains(device))
+        print("PASS  Diagnostic titles, device output and quoted path components are private")
     }
 
     @MainActor static func postSaveRegression(root: URL) async throws {
@@ -331,9 +550,10 @@ import Darwin
                 try manager.setAttributes([.posixPermissions: 0o600, .modificationDate: base], ofItemAtPath: file.path)
                 selection.add(file, stamp: try Core.fileStamp(file)!)
             }
-            var expected = selection.expected
-            if change == .noGeneration { expected[second.path]?.generation = nil }
-            func touchMetadata() throws {
+            var initial = selection.expected
+            if change == .noGeneration { initial[second.path]?.generation = nil }
+            let expected = initial
+            @Sendable func touchMetadata() throws {
                 usleep(5000)
                 guard setxattr(second.path, "local.unfairplay.metadata", "tag", 3, 0, 0) == 0 else {
                     throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
@@ -344,6 +564,7 @@ import Darwin
             if change == .beforeMove { try touchMetadata() }
             let job = Runner()
             let result = await job.trashFiles(files, expected: expected) { url in
+                let manager = FileManager.default
                 try manager.moveItem(at: url, to: moved.appendingPathComponent(url.lastPathComponent))
                 guard url == first else { return }
                 switch change {
@@ -449,11 +670,13 @@ import Darwin
         precondition(!selected.add(first, stamp: newStamp) && selected.stamps[first] == stamp)
         let changed = await selected.checkedFacts()
         precondition(selected.discardChanged(changed) && selected.files == [second])
-        var moved = [URL]()
         let job = Runner()
         for (files, status) in [([first], "失败"), ([first, second], "部分完成"), ([second], "成功")] {
-            moved = []
-            let result = await job.trashFiles(files, expected: snapshot.expected, move: { moved.append($0) })
+            let recorded = OSAllocatedUnfairLock(initialState: [URL]())
+            let result = await job.trashFiles(files, expected: snapshot.expected) { file in
+                recorded.withLock { $0.append(file) }
+            }
+            let moved = recorded.withLock { $0 }
             let outcome = try result.get()
             precondition(moved == files.filter { $0 == second })
             precondition(outcome.removed.count == moved.count)
@@ -553,6 +776,8 @@ import Darwin
                       "Request HTTPS://example.org/subpath?code=" + marker,
                       #"\/Users\/example\/Documents\/"# + marker + ".ipa",
                       "/Users/example/Documents/My " + marker + ".ipa: read failed",
+                      "/Users/example/Documents/O'Neil/" + marker + ".ipa: read failed",
+                      "/Users/example/Documents/含\"引号\"/" + marker + ".ipa: read failed",
                       "/Volumes/archive/" + marker + ".ipa: permission denied",
                       #"{"Authorization":"Bearer "# + marker + #""}"#] {
             var diagnostic = TaskDiagnostic(title: "test", tool: "desktop")
@@ -641,9 +866,10 @@ import Darwin
         precondition(Core.verifiedSingleTrashStamp(for: singleTrashFile, displayed: displayedStampA) == nil)
         precondition(!cachedEntryA.matchesPinned(replacedStampB) && cachedEntryA.matchesPinned(displayedStampA))
         let postConfirmRunner = Runner(verify: {})
-        var trashedPaths: [URL] = []
-        let postConfirmOutcome = try await postConfirmRunner.trashFiles([singleTrashFile], expected: [singleTrashFile.path: displayedStampA], move: { trashedPaths.append($0) }).get()
-        precondition(trashedPaths.isEmpty && postConfirmOutcome.removed.isEmpty && postConfirmOutcome.failures.count == 1)
+        let postConfirmOutcome = try await postConfirmRunner.trashFiles(
+            [singleTrashFile], expected: [singleTrashFile.path: displayedStampA]
+        ) { _ in preconditionFailure("A replaced file must never be moved") }.get()
+        precondition(postConfirmOutcome.removed.isEmpty && postConfirmOutcome.failures.count == 1)
         print("PASS  Single-file context-menu trash rejects pre-confirm and post-confirm file replacement")
 
         // Immediate SaveDestinationPlan snapshot prevents overwriting files created during async input checks

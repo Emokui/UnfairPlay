@@ -86,7 +86,7 @@ func TestSessionMigrationAndReuse(t *testing.T) {
 	directory := t.TempDir()
 	store := NewSession(context.Background(), directory, "account-a", legacy)
 	account, err := store.Get("account")
-	if err != nil || !bytes.Contains(account, []byte("synthetic-secret")) {
+	if err != nil || string(account) != "{\"email\":\"test@example.com\"}" {
 		t.Fatalf("migration: %s, %v", account, err)
 	}
 	if _, err := store.Get("anisette-v4"); err != nil {
@@ -109,7 +109,7 @@ func TestSessionMigrationAndReuse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bytes.Contains(ciphertext, []byte("synthetic-secret")) || bytes.Contains(ciphertext, []byte("synthetic-device-state")) {
+	if bytes.Contains(ciphertext, []byte("test@example.com")) || bytes.Contains(ciphertext, []byte("synthetic-device-state")) {
 		t.Fatal("plaintext on disk")
 	}
 	info, err := os.Stat(path)

@@ -247,7 +247,12 @@ func refreshDownloadLogin(ctx context.Context, store appstore.AppStore, account 
 		}
 		password = value
 	}
-	return runInteractiveLogin(ctx, store, account.Email, password, "", interactive)
+	return guardedLogin(ctx, store, account.Email, password, "", interactive, func(updated appstore.Account) error {
+		if strings.TrimSpace(account.Email) == "" || !strings.EqualFold(strings.TrimSpace(account.Email), strings.TrimSpace(updated.Email)) {
+			return errors.New("refreshed account does not match selected profile")
+		}
+		return nil
+	})
 }
 
 func logAccountSessionFields(event *zerolog.Event, store appstore.AppStore, acc appstore.Account) *zerolog.Event {

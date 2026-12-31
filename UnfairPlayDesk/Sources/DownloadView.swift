@@ -73,7 +73,8 @@ extension ContentView {
         .onKeyPress(.downArrow) { moveResult(1) }
         .onKeyPress(.upArrow) { moveResult(-1) }
         .onKeyPress(.return) {
-            guard !editingQuery, searchFocus == .results, let id = resultFocusID, catalog.apps.contains(where: { $0.id == id }) else { return .ignored }
+            guard !editingQuery, searchFocus == .results else { return .ignored }
+            guard let id = resultFocusID, catalog.apps.contains(where: { $0.id == id }) else { return .handled }
             openCatalogApp(String(id))
             return .handled
         }
@@ -99,8 +100,11 @@ extension ContentView {
     private var catalogSearchBar: some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass").font(.system(size: 14, weight: .light)).foregroundStyle(.secondary)
-            TextField("名称、Bundle ID、ID 或链接", text: Binding(get: { query.draft }, set: editSearch))
+            TextField("名称、Bundle ID、ID 或链接", text: Binding(get: { query.draft }, set: { editSearch($0) }))
                 .textFieldStyle(.plain).font(.system(size: 13)).focused($searchFocus, equals: .query)
+                .endSearchOnOutsideClick(when: searchFocus == .query) {
+                    if searchFocus == .query { searchFocus = nil }
+                }
                 .onSubmit(searchApps)
                 .layoutPriority(1).accessibilityLabel("搜索应用")
             if !query.draft.isEmpty {
@@ -171,15 +175,29 @@ extension ContentView {
                         }.disabled(verifiedDownloads.isEmpty)
                     } label: { Image(systemName: "ellipsis.circle") }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                    .disabled(runner.busy).accessibilityLabel("管理下载记录")
+                    .disabled(runner.busy || !store.canEditDownloads).accessibilityLabel("管理下载记录")
                 }
             }
             Label(defaultDownloadFolder.path, systemImage: "folder")
                 .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                 .help("默认下载文件夹：\(defaultDownloadFolder.path)")
+            if !store.storageReady {
+                Text("当前实例只能查看下载记录。").font(.caption).foregroundStyle(.secondary)
+            } else if store.downloadHistory.unreadable {
+                Text("下载记录无法读取。原始数据已保留，重建前不会写入新记录。")
+                    .font(.caption).foregroundStyle(.orange)
+                Button("备份并重建列表…", action: rebuildDownloads).disabled(runner.busy)
+            } else if store.downloadHistory.skipped > 0 {
+                Text("已跳过 \(store.downloadHistory.skipped) 条损坏记录。下次保存前将备份原始数据。")
+                    .font(.caption).foregroundStyle(.orange)
+            } else if let notice = store.downloadRecoveryNotice {
+                Text(notice).font(.caption).foregroundStyle(.secondary)
+            }
             if downloadedIPAs.isEmpty {
-                Text("暂无下载记录")
-                    .font(.caption).foregroundStyle(.secondary).padding(.vertical, 12)
+                if !store.downloadHistory.unreadable {
+                    Text("暂无下载记录")
+                        .font(.caption).foregroundStyle(.secondary).padding(.vertical, 12)
+                }
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
@@ -191,13 +209,15 @@ extension ContentView {
                 }.frame(height: min(CGFloat(downloadedIPAs.count) * 58, 290))
             }
         }.padding(16).frame(width: 426)
-            .task(id: downloadedIPAs.isEmpty) {
-                guard !downloadedIPAs.isEmpty else { return }
-                while !Task.isCancelled {
-                    do { try await Task.sleep(for: .seconds(2)) }
-                    catch { return }
-                    guard !Task.isCancelled else { return }
-                    refreshIPAReferences(periodic: true)
+            .onDisappear {
+                // Let the popover finish dismissing before presenting a sheet on its window.
+                guard let item = pendingDownloadShare else { return }
+                pendingDownloadShare = nil
+                let account = store.selected
+                DispatchQueue.main.async {
+                    guard !showDownloads, !runner.busy, lanItem == nil, page == .download,
+                          store.selected == account else { return }
+                    lanItem = item
                 }
             }
     }
@@ -220,36 +240,15 @@ extension ContentView {
                     Spacer(minLength: 0)
                 }.padding(.vertical, 9).contentShape(Rectangle())
             }.buttonStyle(.plain).disabled(issue != nil).help(entry.url.path)
-                .contextMenu {
-                    Button("去解密") { openDownloaded(entry) }.disabled(issue != nil || runner.busy)
-                    Button("永久签名 / 安装到设备…") {
-                        withVerifiedFile(entry) { url, stamp in
-                            guard !runner.busy else { return }
-                            showDownloads = false
-                            openInDevicePermasign(url, expected: stamp)
-                        }
-                    }.disabled(issue != nil || runner.busy)
-                    Button("用于初始化模型") {
-                        withVerifiedFile(entry) { url, stamp in
-                            guard !runner.busy, store.canUseSelected else { return }
-                            selectSetupIPA(url, expected: stamp)
-                            showDownloads = false
-                            page = .account
-                            showModelSetup = true
-                        }
-                    }.disabled(issue != nil || runner.busy || !store.canUseSelected)
-                }
             Button {
                 withVerifiedFile(entry) { url, stamp in
                     guard !runner.busy, lanItem == nil else { return }
+                    pendingDownloadShare = LANItem(url: url, stamp: stamp)
                     showDownloads = false
-                    lanItem = LANItem(url: url, stamp: stamp)
                 }
             } label: { Image(systemName: "qrcode").frame(width: 24, height: 28) }
             .buttonStyle(.plain).help("一键安装…").accessibilityLabel("一键安装")
             .disabled(issue != nil || runner.busy)
-            Button { openDownloaded(entry) } label: { Image(systemName: "lock.open").frame(width: 24, height: 28) }
-                .buttonStyle(.plain).help("去解密").accessibilityLabel("去解密").disabled(issue != nil || runner.busy)
             Button {
                 withVerifiedFile(entry) { url, _ in
                     showDownloads = false
@@ -261,23 +260,29 @@ extension ContentView {
                 }
             } label: { Image(systemName: "square.and.arrow.up").frame(width: 24, height: 28) }
                 .buttonStyle(.plain).help("通过 AirDrop 发送").accessibilityLabel("通过 AirDrop 发送").disabled(issue != nil)
-            Menu {
-                if issue != nil {
-                    Button("重新核对") { refreshIPAReferences() }
-                    if let stamp = references.facts[entry.url.standardizedFileURL]?.stamp {
-                        Button("确认当前位置的文件…") { confirmReplacement(entry, stamp: stamp) }
-                    }
-                }
-                Button("仅移除此记录") {
-                    downloadedIPAs.removeAll { $0.id == entry.id }
-                    DownloadedIPA.save(downloadedIPAs)
-                }
-                Button("将此文件移到废纸篓…", role: .destructive) { confirmTrashDownloads(only: entry) }
-                    .disabled(issue != nil)
-            } label: { Image(systemName: "ellipsis") }
-            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-            .disabled(runner.busy).accessibilityLabel("管理 \(entry.url.lastPathComponent)")
+            Button(role: .destructive) {
+                confirmTrashDownloads(only: entry)
+            } label: {
+                Image(systemName: "trash").frame(width: 24, height: 28).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).help("移到废纸篓…").accessibilityLabel("移到废纸篓")
+            .disabled(issue != nil || runner.busy || !store.canEditDownloads)
         }.padding(.horizontal, 6)
+        .contextMenu {
+            Button("去解密") { openDownloaded(entry) }.disabled(issue != nil || runner.busy)
+            Button("安装到设备…") { openDownloadedInDevice(entry) }.disabled(issue != nil || runner.busy)
+            Button("用于初始化模型") {
+                chooseDownloadedSetupIPA(entry, fromDownloads: true)
+            }.disabled(issue != nil || runner.busy || !store.canUseSelected)
+            if issue != nil {
+                Divider()
+                Button("重新核对") { refreshIPAReferences() }
+                if let stamp = references.facts[entry.url.standardizedFileURL]?.stamp {
+                    Button("确认当前位置的文件…") { confirmReplacement(entry, stamp: stamp) }
+                        .disabled(runner.busy || !store.canEditDownloads)
+                }
+            }
+        }
     }
 
     private func confirmReplacement(_ entry: DownloadedIPA, stamp: Core.FileStamp) {
@@ -291,24 +296,33 @@ extension ContentView {
             confirmTitle: "确认当前文件",
             destructive: false,
             action: {
-                let replacement = DownloadedIPA(url: entry.url, appName: entry.url.lastPathComponent, stamp: stamp)
                 Task { @MainActor in
-                    guard await replacement.check() == nil, !runner.busy,
-                          let index = downloadedIPAs.firstIndex(where: { $0.id == entry.id && $0.stamp == entry.stamp }) else {
+                    let replacement = await Task.detached(priority: .userInitiated) {
+                        DownloadedIPA(url: entry.url, appName: entry.url.lastPathComponent, stamp: stamp)
+                    }.value
+                    guard await replacement.check() == nil, !runner.busy, store.canEditDownloads else {
                         noticeText = "文件或记录发生变化，请重新核对。"; refreshIPAReferences(); return
                     }
-                    downloadedIPAs[index] = replacement
-                    DownloadedIPA.save(downloadedIPAs)
+                    store.updateDownloads { rows in
+                        guard let index = rows.firstIndex(where: { $0.identity == entry.identity }) else {
+                            noticeText = "下载记录已变化，请重新核对。"; return
+                        }
+                        rows[index] = replacement
+                    }
                     refreshIPAReferences()
                 }
             }
         )
     }
 
-    private func withVerifiedFile(_ entry: DownloadedIPA, action: @escaping (URL, Core.FileStamp) -> Void) {
+    func withVerifiedFile(_ entry: DownloadedIPA, action: @escaping (URL, Core.FileStamp) -> Void) {
+        guard showDownloads, page == .download else { return }
+        let account = store.selected
+        let request = fileActions.begin(.download)
         Task { @MainActor in
             let verified = await entry.verifiedFile()
-            guard showDownloads, downloadedIPAs.contains(where: { $0.id == entry.id && $0.stamp == entry.stamp }) else { return }
+            guard fileActions.finish(request), page == .download, showDownloads, store.selected == account,
+                  downloadedIPAs.contains(where: { $0.identity == entry.identity }) else { return }
             guard let stamp = verified.stamp else {
                 showDownloads = false
                 let issue = verified.issue ?? "暂时无法核对文件"
@@ -320,39 +334,61 @@ extension ContentView {
         }
     }
 
-    private func openDownloaded(_ entry: DownloadedIPA) {
+    func openDownloadedInDevice(_ entry: DownloadedIPA) {
+        withVerifiedFile(entry) { url, stamp in
+            guard !runner.busy else { return }
+            // Keep the verified identity and the navigation in the same main-actor turn.
+            showDownloads = false
+            applyDeviceSelection(url.standardizedFileURL, stamp: stamp)
+            page = .device
+        }
+    }
+
+    func openDownloaded(_ entry: DownloadedIPA) {
         withVerifiedFile(entry) { url, stamp in
             guard !runner.busy else { return }
             showDownloads = false
-            imports = IPAImportQueue()
+            // A deliberate handoff selects just this file. Keep already requested imports
+            // in the library without changing the new selection when they finish.
+            imports.keepInLibraryOnly()
             selectedIPAs = IPASelection()
             selectedIPAs.add(url, stamp: stamp)
             page = .decrypt
         }
     }
 
-    private func clearDownloadHistory() {
-        guard !runner.busy else { return }
+    private func rebuildDownloads() {
+        guard !runner.busy, store.storageReady, store.downloadHistory.unreadable else { return }
         showDownloads = false
-        let count = downloadedIPAs.count
+        confirmationPrompt = DeskConfirmationPrompt(
+            symbol: "clock.arrow.circlepath", title: "备份并重建下载列表？", subtitle: nil,
+            message: "将无法读取的原始记录备份到本机应用偏好设置，再创建空列表。磁盘上的 IPA 文件保持原样。",
+            highlights: [], confirmTitle: "备份并重建", destructive: false,
+            action: { store.updateDownloads(rebuild: true) { _ in } }
+        )
+    }
+
+    private func clearDownloadHistory() {
+        guard !runner.busy, store.canEditDownloads else { return }
+        showDownloads = false
+        let confirmed = Set(downloadedIPAs.map(\.identity))
         confirmationPrompt = DeskConfirmationPrompt(
             symbol: "clock.arrow.circlepath",
-            title: "清除 \(count) 条下载记录？",
+            title: "清除 \(confirmed.count) 条下载记录？",
             subtitle: nil,
             message: "仅清空右上角「已下载 IPA」列表中的历史记录，磁盘上的所有 IPA 文件均保留在原位置。",
             highlights: [],
             confirmTitle: "仅清除记录",
             destructive: true,
             action: {
-                downloadedIPAs = []
-                downloadHistoryFilter = ""
-                DownloadedIPA.save([])
+                store.updateDownloads { rows in rows.removeAll { confirmed.contains($0.identity) } }
             }
         )
     }
 
-    private func confirmTrashDownloads(only item: DownloadedIPA? = nil) {
-        guard !runner.busy else { return }
+    func confirmTrashDownloads(only item: DownloadedIPA? = nil) {
+        guard !runner.busy, store.canEditDownloads, trashRequest == nil else { return }
+        fileActions.cancel()
         refreshIPAReferences()
         let entries = verifiedDownloads.filter { item == nil || ($0.id == item?.id && $0.stamp == item?.stamp) }
         // Pin the complete current stamp before showing the confirmation.
@@ -371,6 +407,7 @@ extension ContentView {
             expected: expected,
             requiredSelection: nil,
             skippedCount: skipped,
+            downloads: Set(entries.map(\.identity)),
             fallbackNames: fallbacks
         )
     }
@@ -428,6 +465,15 @@ extension ContentView {
                     }.scrollTargetLayout().deskCard()
                 }.scrollPosition(id: $resultScrollID)
                     .focusable().focusEffectDisabled().focused($searchFocus, equals: .results)
+                    .onAppear {
+                        // During a region change the old scroll view disappears. Wait for the
+                        // replacement to join the focus chain before assigning keyboard focus.
+                        DispatchQueue.main.async {
+                            guard catalog.searched, !catalog.apps.isEmpty, !editingQuery, !query.submitted.isEmpty,
+                                  page == .download, !showAppDetails, !showDownloads, searchFocus == nil else { return }
+                            searchFocus = .results
+                        }
+                    }
                     .onChange(of: resultFocusID) {
                         if let id = resultFocusID { proxy.scrollTo(id) }
                     }
@@ -491,7 +537,7 @@ extension ContentView {
             versionList(id, app: app)
             downloadBar(id, app: app)
         }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .task(id: "\(id):\(catalog.country):\(store.selected?.uuidString ?? "")") {
+            .task(id: "\(id):\(catalog.country):\(store.selected?.uuidString ?? ""):\(appLookupRetry)") {
                 await catalog.lookUpAppName(id)
             }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in

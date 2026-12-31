@@ -1,17 +1,18 @@
 import Foundation
 import Security
 import Darwin
+import os
 
 // One private socket per verified worker. Its first byte selects read, create-if-missing,
 // or delete. The reply is a status byte followed by the key or a displayable error.
-final class SessionKeyChannel {
+final class SessionKeyChannel: Sendable {
     private static let queue = DispatchQueue(label: "local.unfairplay.desk.session-keys")
-    private static var keys: [UUID: Data] = [:] // accessed only on queue
+    // Keep keychain work ordered on the queue. Hold the cache lock only for dictionary access.
+    private static let keys = OSAllocatedUnfairLock(initialState: [UUID: Data]())
     let child: FileHandle
     private let parent: FileHandle
-    private let socketLock = NSLock()
-    private var cancelled = false
-    private var closed = false
+    private enum State: Sendable { case open, cancelled, closed }
+    private let socket = OSAllocatedUnfairLock(initialState: State.open)
 
     init() throws {
         var sockets: [Int32] = [-1, -1]
@@ -34,14 +35,14 @@ final class SessionKeyChannel {
         try? child.close()
         DispatchQueue.global(qos: .userInitiated).async { [self] in
             defer {
-                socketLock.withLock {
-                    closed = true
+                socket.withLock { state in
+                    state = .closed
                     try? parent.close()
                 }
             }
             guard let request = (try? parent.read(upToCount: 1))?.first else { return }
             let result: Result<Data, Error>? = Self.queue.sync {
-                guard !socketLock.withLock({ cancelled }) else { return nil }
+                guard socket.withLock({ $0 == .open }) else { return nil }
                 return Result {
                     if deleting && request == 68 { // D
                         try Self.remove(account)
@@ -66,16 +67,20 @@ final class SessionKeyChannel {
     }
 
     func cancel() {
-        socketLock.withLock {
-            guard !closed, !cancelled else { return }
-            cancelled = true
+        socket.withLock { state in
+            guard state == .open else { return }
+            state = .cancelled
             // Wake any pending I/O. The serving task owns the final close.
             _ = shutdown(parent.fileDescriptor, SHUT_RDWR)
         }
     }
 
     static func forget(_ id: UUID) {
-        queue.async { keys.removeValue(forKey: id) }
+        queue.async { invalidate(id) }
+    }
+
+    private static func invalidate(_ id: UUID) {
+        _ = keys.withLock { $0.removeValue(forKey: id) }
     }
 
     private static func query(_ id: UUID) -> [String: Any] {
@@ -87,8 +92,8 @@ final class SessionKeyChannel {
     private static func key(_ id: UUID, create: Bool) throws -> Data {
         // Create is requested under ipatool's profile lock only when no encrypted
         // file exists. An external CLI revoke might have removed our cached key.
-        if !create, let key = keys[id] { return key }
-        keys.removeValue(forKey: id)
+        if !create, let key = keys.withLock({ $0[id] }) { return key }
+        invalidate(id)
         var lookup = query(id)
         lookup[kSecMatchLimit as String] = kSecMatchLimitOne
         lookup[kSecReturnData as String] = true
@@ -118,12 +123,12 @@ final class SessionKeyChannel {
             _ = memset_s(pointer, count, 0, count)
             pointer.deallocate()
         })
-        keys[id] = cached
+        keys.withLock { $0[id] = cached }
         return cached
     }
 
     private static func remove(_ id: UUID) throws {
-        keys.removeValue(forKey: id)
+        invalidate(id)
         let status = SecItemDelete(query(id) as CFDictionary)
         if status != errSecItemNotFound { try check(status) }
     }

@@ -17,6 +17,9 @@ extension ContentView {
             Text("指定版本 ID").font(.headline)
             TextField("输入正整数，留空使用最新版", text: $versionDraft)
                 .textFieldStyle(.roundedBorder).focused($searchFocus, equals: .draft)
+                .endSearchOnOutsideClick(when: searchFocus == .draft) {
+                    if searchFocus == .draft { searchFocus = nil }
+                }
                 .onSubmit { if draftValid { selectVersion(versionDraft) } }
             if !draftValid {
                 Label("版本 ID 应为正整数，原选择已保留。", systemImage: "exclamationmark.circle")
@@ -55,7 +58,10 @@ extension ContentView {
                 }
             }.frame(minWidth: 100, maxWidth: 195).padding(.horizontal, 9).frame(height: 27)
                 .background(DeskAppearance.background, in: RoundedRectangle(cornerRadius: 7))
-                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(searchFocus == .filter ? DeskAppearance.accent : .clear))
+                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(searchFocus == .filter ? DeskAppearance.accent : .clear).allowsHitTesting(false))
+                .endSearchOnOutsideClick(when: searchFocus == .filter) {
+                    if searchFocus == .filter { searchFocus = nil }
+                }
             Picker("版本来源", selection: $catalog.source) {
                 ForEach(VersionSource.allCases) { Text($0.rawValue).tag($0) }
             }.labelsHidden().fixedSize().controlSize(.small).disabled(locked)
@@ -172,73 +178,67 @@ extension ContentView {
         let version = job?.version ?? catalog.details[selected]?.displayVersion ??
             catalog.versions.first(where: { $0.id == selected })?.version
         let folder = job?.directory ?? defaultDownloadFolder
-        return HStack(spacing: 16) {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    Text(selected.isEmpty ? "最新版 \(job?.version == "最新版" ? "" : (job?.version ?? app?.version ?? ""))" : (version ?? "指定版本"))
-                        .fontWeight(.semibold).lineLimit(1)
-                    if !selected.isEmpty {
-                        Text("ID \(selected)").foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
-                        if catalog.details[selected] == nil && canDownload && job == nil {
-                            Button("读取信息", action: loadVersionMetadata).buttonStyle(.link).disabled(runner.busy)
-                        }
-                    }
-                }
-                HStack(spacing: 10) {
-                    Toggle("直接保存", isOn: $saveIPAsDirectly).disabled(runner.busy)
-                        .help("下载时直接保存到默认文件夹，同名文件追加序号")
-                    Toggle("不再更新", isOn: $preventAppStoreUpdates)
-                        .disabled(runner.busy || catalog.purchaseStatus(for: id, accountID: store.selected) == .unowned)
-                        .help("保存时移除 IPA 的 App Store 更新识别元数据")
-                    Divider().frame(height: 12)
-                    if saveIPAsDirectly || job != nil {
-                        Button { chooseDefaultDownloadFolder() } label: {
-                            Label(folder.lastPathComponent, systemImage: "folder")
-                                .lineLimit(1).truncationMode(.middle)
-                        }.buttonStyle(.link).help("保存到 \(folder.path)，点击更改").disabled(runner.busy)
-                    } else { Text("下载前选择位置").foregroundStyle(.secondary) }
-                }.toggleStyle(.checkbox).controlSize(.small)
-                if let warning = catalog.metadataError {
-                    Text(warning).font(.system(size: 11)).foregroundStyle(.orange).lineLimit(2).help(warning)
-                }
-                if job == nil,
-                   let account = store.selectedProfile,
-                   let accountCountry = StorefrontRegions.country(forStoreFront: account.storeFront),
-                   accountCountry != catalog.country {
-                    let browseName = StorefrontRegions.name(for: catalog.country)
-                    let accountRegionName = StorefrontRegions.name(for: accountCountry)
-                    let matchingAccount = store.profiles.first {
-                        $0.id != account.id && $0.deletionPending != true && $0.appleID != nil && $0.loginCleared != true
-                            && StorefrontRegions.country(forStoreFront: $0.storeFront) == catalog.country
-                    }
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 16) {
+                VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 8) {
-                        Label("当前浏览\(browseName)商店，所选账户为\(accountRegionName)", systemImage: "globe")
-                            .foregroundStyle(.orange)
-                            .lineLimit(1)
-                        if let matchingAccount {
-                            Button("切换到“\(matchingAccount.name)”") {
-                                store.selected = matchingAccount.id
+                        Text(selected.isEmpty ? "最新版 \(job?.version == "最新版" ? "" : (job?.version ?? app?.version ?? ""))" : (version ?? "指定版本"))
+                            .fontWeight(.semibold).lineLimit(1)
+                        if !selected.isEmpty {
+                            Text("ID \(selected)").foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
+                            if catalog.details[selected] == nil && canDownload && job == nil {
+                                Button("读取信息", action: loadVersionMetadata).buttonStyle(.link).disabled(runner.busy)
                             }
-                            .buttonStyle(.link)
-                            .disabled(runner.busy)
                         }
-                        Button("切回\(accountRegionName)商店") {
-                            catalog.selectCountry(accountCountry)
-                        }
-                        .buttonStyle(.link)
-                        .disabled(runner.busy)
                     }
-                    .font(.system(size: 11))
+                    HStack(spacing: 10) {
+                        Toggle("直接保存", isOn: $saveIPAsDirectly).disabled(runner.busy)
+                            .help("下载时直接保存到默认文件夹，同名文件追加序号")
+                        Toggle("不再更新", isOn: $preventAppStoreUpdates)
+                            .disabled(runner.busy || catalog.purchaseStatus(for: id, accountID: store.selected) == .unowned)
+                            .help("保存时移除 IPA 的 App Store 更新识别元数据")
+                        Divider().frame(height: 12)
+                        if saveIPAsDirectly || job != nil {
+                            Button { chooseDefaultDownloadFolder() } label: {
+                                Label(folder.lastPathComponent, systemImage: "folder")
+                                    .lineLimit(1).truncationMode(.middle)
+                            }.buttonStyle(.link).help("保存到 \(folder.path)，点击更改").disabled(runner.busy)
+                        } else { Text("下载前选择位置").foregroundStyle(.secondary) }
+                    }.toggleStyle(.checkbox).controlSize(.small)
+                    if let warning = catalog.metadataError {
+                        Text(warning).font(.system(size: 11)).foregroundStyle(.orange).lineLimit(2).help(warning)
+                    }
                 }
+                Spacer(minLength: 0)
+                downloadAction(id, app: app)
             }
-            Spacer(minLength: 0)
-            downloadAction(id, app: app)
+            if job == nil,
+               let account = store.selectedProfile,
+               let accountCountry = StorefrontRegions.country(forStoreFront: account.storeFront),
+               accountCountry != catalog.country {
+                let browseName = StorefrontRegions.name(for: catalog.country)
+                let accountRegionName = StorefrontRegions.name(for: accountCountry)
+                let matchingAccount = store.profiles.first {
+                    $0.id != account.id && !$0.isDeletingInProgress && $0.appleID != nil && $0.loginCleared != true
+                        && StorefrontRegions.country(forStoreFront: $0.storeFront) == catalog.country
+                }
+                StoreRegionNotice(
+                    browse: browseName, account: accountRegionName,
+                    matchingName: matchingAccount?.name,
+                    switchAccount: { if let matchingAccount { store.selected = matchingAccount.id } },
+                    switchStore: { catalog.selectCountry(accountCountry) }
+                )
+                .disabled(runner.busy)
+            }
         }.padding(.horizontal, 16).padding(.vertical, 13).deskCard(cornerRadius: 13)
     }
 
     @ViewBuilder private func downloadAction(_ id: String, app: CatalogApp?) -> some View {
         let loadingName = catalog.isWaitingForAppName(id)
-        if sessionCheckPending {
+        if loadingName && catalog.appLookupFailed {
+            Button("重试读取应用信息") { appLookupRetry &+= 1 }
+                .help("上次查询未成功，请检查网络后重试")
+        } else if sessionCheckPending {
             ProgressView("正在核对会话…").controlSize(.small)
         } else if sessionCheckFailed {
             Button("重新检查会话") { refreshSessions(showNotice: true) }.disabled(runner.busy)
@@ -273,5 +273,41 @@ extension ContentView {
                 .disabled(runner.busy || !canDownload || !catalog.validVersion || loadingName)
                 .help(runner.busy ? "请等待当前任务完成" : (loadingName ? "正在获取应用名称" : "从 Apple 下载 IPA"))
         }
+    }
+}
+
+// The region mismatch gets the full width of the footer. Only a long account
+// name may truncate, never either region or the action for returning to it.
+struct StoreRegionNotice: View {
+    let browse: String
+    let account: String
+    let matchingName: String?
+    let switchAccount: () -> Void
+    let switchStore: () -> Void
+
+    private var regions: some View {
+        Label("浏览\(browse) · 账户\(account)", systemImage: "globe")
+            .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var actions: some View {
+        HStack(spacing: 12) {
+            if let matchingName {
+                Button(action: switchAccount) {
+                    Text("切换到“\(matchingName)”").lineLimit(1).truncationMode(.middle)
+                }
+                .help("切换到“\(matchingName)”")
+            }
+            Button("切回\(account)商店", action: switchStore).fixedSize()
+        }
+        .buttonStyle(.link)
+    }
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) { regions; actions }.fixedSize(horizontal: true, vertical: false)
+            VStack(alignment: .leading, spacing: 5) { regions; actions }
+        }
+        .font(.system(size: 11))
     }
 }

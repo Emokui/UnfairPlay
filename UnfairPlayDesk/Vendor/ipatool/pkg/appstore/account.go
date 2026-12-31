@@ -6,6 +6,6 @@ type Account struct {
 	DirectoryServicesID string `json:"directoryServicesIdentifier,omitempty"`
 	Name                string `json:"name,omitempty"`
 	StoreFront          string `json:"storeFront,omitempty"`
-	Password            string `json:"password,omitempty"`
+	Password            string `json:"-"` // interactive input only
 	Pod                 string `json:"pod,omitempty"`
 }

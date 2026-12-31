@@ -193,6 +193,12 @@ func (t *appstore) storeProvisioningChallenge(authenticate func() (LoginOutput, 
 }
 
 func (t *appstore) prepareAuthentication(ctx context.Context, endpoint string, hardwareID []byte) (http.Header, []byte, bool, error) {
+	return t.prepareAuthenticationWith(ctx, endpoint, hardwareID, storeauth.AnisetteHeaders)
+}
+
+func (t *appstore) prepareAuthenticationWith(ctx context.Context, endpoint string, hardwareID []byte,
+	loadHeaders func(context.Context, *http.Client, []byte) (http.Header, []byte, error),
+) (http.Header, []byte, bool, error) {
 	prepare, cancel := context.WithTimeout(ctx, loginRuntimeTimeout)
 	defer cancel()
 	if storeauth.HasStoreAMDState(t.anisetteState) {
@@ -219,7 +225,7 @@ func (t *appstore) prepareAuthentication(ctx context.Context, endpoint string, h
 	}
 
 	t.reportAuthenticationStage("正在配置 Apple 设备认证")
-	headers, state, err := storeauth.AnisetteHeaders(prepare, t.authHTTP, t.anisetteState)
+	headers, state, err := loadHeaders(prepare, t.authHTTP, t.anisetteState)
 	if err != nil {
 		return nil, nil, false, fmt.Errorf("prepare Apple authentication: %w", err)
 	}

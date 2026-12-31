@@ -3,8 +3,153 @@ import CoreImage
 typealias ViewState<Value> = SwiftUI.State<Value>
 
 @main struct LANRegression {
+    @MainActor static func checkPresentation(_ item: LANItem) async throws {
+        _ = NSApplication.shared
+        let ip = "192.168.1.20"
+        let link = "http://192.168.1.20:12345/fixture/demo-this-link-is-for-local-layout-checks-only"
+        let expiry = Date().timeIntervalSince1970 + 900
+        let transfer = LANReply(link: link, privacy: nil, expires: expiry, failure: nil,
+                                stage: 3, clients: ["192.168.1.40": 3, "192.168.1.42": 4], overflow: false)
+        let phases: [LANSharePanel.Phase] = [.setup, .checking, .consent("present"), .consent("unknown"),
+                                              .sharing(link, expiry), .stopping]
+        var sizes = [CGSize]()
+        for phase in phases {
+            let panel = LANSharePanel(item: item, phase: phase, addresses: [ip], ip: .constant(ip),
+                                      notice: "", copied: false, reply: transfer, action: { _ in })
+            let view = NSHostingView(rootView: panel.background(Color(nsColor: .windowBackgroundColor)))
+            sizes.append(view.fittingSize)
+            if case .sharing = phase {
+                let window = NSWindow(contentRect: CGRect(origin: .zero, size: view.fittingSize),
+                                      styleMask: .borderless, backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                window.contentView = view
+                defer { window.close() }
+                let detector = CIDetector(ofType: CIDetectorTypeQRCode, context: nil,
+                                          options: [CIDetectorAccuracy: CIDetectorAccuracyHigh])!
+                for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+                    window.appearance = NSAppearance(named: appearance)
+                    var matched = false
+                    for _ in 0..<20 {
+                        try await Task.sleep(for: .milliseconds(80))
+                        view.layoutSubtreeIfNeeded()
+                        guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { continue }
+                        view.cacheDisplay(in: view.bounds, to: bitmap)
+                        guard let image = bitmap.cgImage else { continue }
+                        let results = detector.features(in: CIImage(cgImage: image))
+                        if results.contains(where: { ($0 as? CIQRCodeFeature)?.messageString == link }) {
+                            matched = true
+                            break
+                        }
+                    }
+                    guard matched else { throw DeskError("无法从一键安装弹窗识别二维码") }
+                }
+                print("PASS  Compact rendered QR decodes to the correct link in light and dark appearances")
+            }
+        }
+        precondition(sizes[0].width > 0 && sizes[0].height > 0 && sizes.allSatisfy { $0 == sizes[0] })
+        precondition(sizes[0].width <= 390 && sizes[0].height <= 405)
+        print("PASS  Compact sheet stays the same size for setup, privacy, QR, transfer details and stopping")
+
+        func thumb(_ y: CGFloat, _ height: CGFloat) -> CGRect? {
+            AccountScrollList<EmptyView>.thumb(content: CGRect(x: 0, y: y, width: 200, height: height), visible: 216)
+        }
+        precondition(thumb(0, 216) == nil && thumb(0, 180) == nil)
+        precondition(thumb(10, 432)?.minY == 0 && thumb(-216, 432)?.maxY == 216)
+        precondition(thumb(-108, 432)?.midY == 108 && thumb(-108, 432)?.width == 6)
+        precondition(thumb(-5000, 3200)?.height == 22 && thumb(-5000, 3200)?.maxY == 216)
+        typealias ListView = AccountScrollList<EmptyView>
+        let middle = thumb(-108, 432)!
+        let grab = ListView.grab(at: middle.minY + 7, in: middle)
+        precondition(grab == 7 && ListView.grab(at: 0, in: middle) == middle.height / 2)
+        precondition(ListView.progress(at: 61, grab: grab, height: middle.height, visible: 216) == 0.5)
+        precondition(ListView.progress(at: -10, grab: grab, height: middle.height, visible: 216) == 0)
+        precondition(ListView.progress(at: 240, grab: grab, height: middle.height, visible: 216) == 1)
+        print("PASS  Account thumb appears only for overflow, retains the grab point and clamps at both ends")
+    }
+
+    // Only dispatch events to the in-process test panel. No system pointer movement.
+    @MainActor static func checkAccountDrag() async throws {
+        var clickedAccount: Int?
+        let host = NSHostingView(rootView: AccountScrollList {
+            VStack(spacing: 2) {
+                ForEach(1...14, id: \.self) { n in
+                    Button {
+                        clickedAccount = n
+                    } label: {
+                        HStack {
+                            Text("Account \(n)")
+                            Spacer()
+                            Image(systemName: "checkmark.circle.fill")
+                        }
+                        .padding(.horizontal, 8)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }.frame(width: 250, height: 216))
+        let panel = NSPanel(contentRect: CGRect(origin: CGPoint(x: -9000, y: -9000), size: host.fittingSize),
+                            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        defer { panel.close() }
+        panel.contentView = host
+        panel.hidesOnDeactivate = false
+        panel.alphaValue = 0.01
+        panel.orderBack(nil)
+        panel.setFrameOrigin(NSPoint(x: -9000, y: -9000))
+        try await Task.sleep(for: .milliseconds(150))
+
+        func findScroll(_ view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView { return scroll }
+            for child in view.subviews {
+                if let scroll = findScroll(child) { return scroll }
+            }
+            return nil
+        }
+        guard let scroll = findScroll(host), let document = scroll.documentView else {
+            throw DeskError("未能创建测试账户列表")
+        }
+        let end = document.frame.height - scroll.contentView.bounds.height
+        precondition(end > 0)
+        func mouse(_ type: NSEvent.EventType, _ x: CGFloat, _ y: CGFloat) {
+            let point = host.convert(NSPoint(x: x, y: y), to: nil)
+            let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+            NSApp.sendEvent(event)
+        }
+        // Right-edge button clicks just inside content (250 - 14 - 2 = 234) must activate the row button without jumping scroll.
+        clickedAccount = nil
+        mouse(.leftMouseDown, 234, 180)
+        try await Task.sleep(for: .milliseconds(30))
+        mouse(.leftMouseUp, 234, 180)
+        try await Task.sleep(for: .milliseconds(60))
+        precondition(clickedAccount != nil && scroll.contentView.bounds.minY == 0)
+
+        for (x, start, finish, target) in [(CGFloat(246), CGFloat(20), CGFloat(211), end), (239, 165, 4, 0)] {
+            mouse(.leftMouseDown, x, start)
+            try await Task.sleep(for: .milliseconds(40))
+            mouse(.leftMouseDragged, x, 100)
+            try await Task.sleep(for: .milliseconds(80))
+            let middle = scroll.contentView.bounds.minY
+            precondition(middle > 0 && middle < end)
+            mouse(.leftMouseDragged, x, finish)
+            try await Task.sleep(for: .milliseconds(80))
+            mouse(.leftMouseUp, x, finish)
+            precondition(abs(scroll.contentView.bounds.minY - target) < 1)
+        }
+        print("PASS  Mouse dragging from the thumb and its wider hit area reaches both ends of the account list")
+    }
+
     @MainActor static func main() async throws {
         let path = FileManager.default.temporaryDirectory.appendingPathComponent("test-\(UUID()).ipa")
+        let privatePath = path.deletingLastPathComponent().appendingPathComponent("private-\(UUID()).ipa")
+        defer {
+            try? FileManager.default.removeItem(at: privatePath)
+            try? FileManager.default.removeItem(at: path)
+        }
         do {
             let root = path.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
             let app = root.appendingPathComponent("Payload/Demo.app")
@@ -22,10 +167,21 @@ typealias ViewState<Value> = SwiftUI.State<Value>
             try task.run()
             task.waitUntilExit()
             precondition(task.terminationStatus == 0)
+            let account = ["apple-id": "fixture@example.invalid"]
+            try PropertyListSerialization.data(fromPropertyList: account, format: .binary, options: 0)
+                .write(to: root.appendingPathComponent("iTunesMetadata.plist"))
+            let second = Process()
+            second.executableURL = task.executableURL
+            second.currentDirectoryURL = root
+            second.arguments = ["-qr", privatePath.path, "Payload", "iTunesMetadata.plist"]
+            try second.run()
+            second.waitUntilExit()
+            precondition(second.terminationStatus == 0)
         }
         let bytes = try Data(contentsOf: path)
-        defer { try? FileManager.default.removeItem(at: path) }
         let item = LANItem(url: path, stamp: try Core.fileStamp(path)!)
+        try await checkPresentation(item)
+        try await checkAccountDrag()
         guard let address = LANNetwork.addresses().first else { throw DeskError("需要局域网地址") }
         try await Task.sleep(nanoseconds: 10_000_000)
         precondition(setxattr(path.path,"local.unfairplay.lanregression","ok",2,0,0) == 0)
@@ -35,9 +191,26 @@ typealias ViewState<Value> = SwiftUI.State<Value>
         print("PASS  Metadata-only changes revalidated immediately before launch")
         let service = Runner()
         let worker = URL(fileURLWithPath: ProcessInfo.processInfo.environment["DESK_WORKER"]!)
+        let lanTool = worker.deletingLastPathComponent().appendingPathComponent("lan-share")
+        let privateStamp = LANItem(url: privatePath, stamp: try Core.fileStamp(privatePath)!).fingerprint
+        let privateArgs = ["-ip", address, "-file", privatePath.path, "-stamp", privateStamp]
+        defer { if service.busy { service.stop() } }
+        for extra in [[], ["-account-consent", checked]] {
+            service.launch(lanTool, privateArgs + extra, title: "Privacy check")
+            for _ in 0..<100 where service.busy { try await Task.sleep(for: .milliseconds(50)) }
+            let warning = LANReply.latest(in: service.log)
+            precondition(!service.busy && warning?.privacy == "present" && warning?.link == nil)
+            precondition(!service.output.contains("fixture@example.invalid"))
+        }
+        service.launch(lanTool, privateArgs + ["-account-consent", privateStamp], title: "Confirmed fixture")
+        for _ in 0..<100 where service.busy && service.log.isEmpty { try await Task.sleep(for: .milliseconds(50)) }
+        precondition(service.busy && LANReply.latest(in: service.log)?.link != nil)
+        service.stop()
+        for _ in 0..<100 where service.busy { try await Task.sleep(for: .milliseconds(50)) }
+        precondition(!service.busy)
+        print("PASS  No account address or sharing link before confirmation of the exact file")
         service.launch(worker.deletingLastPathComponent().appendingPathComponent("lan-share"),
                        ["-ip", address, "-file", path.path, "-stamp", checked], title: "Test")
-        defer { if service.busy { service.stop() } }
         for _ in 0..<100 where service.busy && service.log.isEmpty { try await Task.sleep(nanoseconds: 50_000_000) }
         struct Reply: Decodable { let link: URL; let expires: TimeInterval; let stage: Int }
         let reply = try JSONDecoder().decode(Reply.self, from: Data(service.log.utf8))

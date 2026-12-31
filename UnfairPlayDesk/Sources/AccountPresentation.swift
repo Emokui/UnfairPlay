@@ -2,9 +2,17 @@ import SwiftUI
 
 extension ContentView {
     func requiresLogin(_ id: UUID) -> Bool {
-        accountsNeedingLogin.contains(id) || sessionStates[id]?.needsLogin == true
+        guard let profile = store.profiles.first(where: { $0.id == id }) else { return true }
+        return profile.pendingLogin != nil || profile.loginUncertain == true ||
+            accountsNeedingLogin.contains(id) || sessionStates[id]?.needsLogin == true
     }
     var needsSelectedLogin: Bool { store.selected.map(requiresLogin) ?? false }
+    var canClearSelectedLogin: Bool {
+        guard let profile = store.selectedProfile else { return false }
+        if profile.appleID != nil && profile.loginCleared != true { return true }
+        guard let status = sessionStates[profile.id] else { return false }
+        return status != .missing
+    }
 
     private var hasBoundAccount: Bool {
         store.canUseSelected && store.selectedProfile?.appleID != nil && store.selectedProfile?.loginCleared != true
@@ -20,7 +28,13 @@ extension ContentView {
     }
 
     func accountStatus(_ profile: Profile) -> String {
-        if profile.deletionPending == true { return "待完成删除" }
+        if profile.isDeletingInProgress { return "待完成删除" }
+        if profile.pendingLogin != nil { return "正在确认登录" }
+        if profile.loginUncertain == true { return "登录未完整保存，请重新登录" }
+        if profile.appleID == nil || profile.loginCleared == true,
+           let state = sessionStates[profile.id], state != .missing {
+            return state == .inaccessible ? "无法核对本地凭据" : "仍有本地凭据，可清除"
+        }
         if profile.loginCleared == true { return "登录已清除" }
         if profile.appleID == nil { return "未登录" }
         if accountsNeedingLogin.contains(profile.id) { return "需要重新登录" }
@@ -55,9 +69,7 @@ extension ContentView {
         sessionRefresh = token
         let root = store.root
         let selected = store.selected
-        let ids = store.profiles.filter {
-            $0.appleID != nil && $0.loginCleared != true && $0.deletionPending != true
-        }.map(\.id)
+        let ids = store.profiles.filter { !$0.isDeletingInProgress }.map(\.id)
         Task { @MainActor in
             let verified = verifiedAccounts
             let (states, retained) = await Task.detached(priority: .utility) {

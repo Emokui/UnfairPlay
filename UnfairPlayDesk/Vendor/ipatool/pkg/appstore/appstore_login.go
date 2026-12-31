@@ -325,7 +325,6 @@ func (t *appstore) loginContext(ctx context.Context, email, password, authCode, 
 		PasswordToken:       res.Data.PasswordToken,
 		DirectoryServicesID: directoryServicesID,
 		StoreFront:          sf,
-		Password:            password,
 		Pod:                 pod,
 	}
 

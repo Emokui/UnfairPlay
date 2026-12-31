@@ -1,6 +1,8 @@
 # UnfairPlay desktop patches
 
-Base: ipatool 2.8.0 desktop branch. CLI version: `2.8.0-desk.10`.
+Base: ipatool 2.8.0 desktop branch. CLI version: `2.8.0-desk.12`.
+
+The desktop saves a pending marker before approving an identity. The worker indicates when session persistence completes so the desktop can distinguish a rejected login from a later cookie write failure.
 
 Selected v2.8.1 changes: compact ARM64 Apple assets and legacy cache migration, process-local bundle reuse, shared immutable Mach-O preparation, bounded Unicorn JIT buffer, restore-image User-Agent/read-ahead, and authentication dialog response handling. Existing desktop authentication, account isolation, free-license acquisition, and purchased-app downloads remain.
 

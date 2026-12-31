@@ -66,38 +66,47 @@ func run() error {
 	addr := flag.String("ip", "", "LAN IPv4")
 	path := flag.String("file", "", "IPA")
 	expected := flag.String("stamp", "", "original stamp")
+	consent := flag.String("account-consent", "", "file stamp confirmed for sharing account metadata")
 	flag.Parse()
 	ip := net.ParseIP(*addr)
 	network := subnet(ip)
 	if network == nil {
 		return errors.New("请选择已连接的 Wi-Fi 或以太网地址。")
 	}
-	if !strings.EqualFold(filepath.Ext(*path), ".ipa") {
+	return startShare(ip, network, *path, *expected, *consent, os.Stdout, net.Listen)
+}
+
+func startShare(ip net.IP, network *net.IPNet, path, expected, consent string, out io.Writer, listen func(string, string) (net.Listener, error)) error {
+	if !strings.EqualFold(filepath.Ext(path), ".ipa") {
 		return errors.New("只能选择 IPA 文件。")
 	}
-	fd, err := syscall.Open(*path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return errors.New("无法打开 IPA，请重新选择文件。")
 	}
-	f := os.NewFile(uintptr(fd), *path)
+	f := os.NewFile(uintptr(fd), path)
 	defer f.Close()
 	watch := monitor(f)
 	if watch != nil {
 		defer syscall.Close(watch.queue)
 	}
 	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 || fullStamp(info) != *expected {
+	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 || fullStamp(info) != expected {
 		return errors.New("文件已变化或为空，请重新选择。")
 	}
 	meta, err := inspectPackage(f, info.Size())
 	if err != nil {
 		return err
 	}
+	if notice := accountNotice(f, info.Size()); notice != "" && consent != fullStamp(info) {
+		// No token, listening socket, or QR link until this exact file is confirmed.
+		return json.NewEncoder(out).Encode(map[string]string{"privacy": notice})
+	}
 	token := make([]byte, 24)
 	if _, err = rand.Read(token); err != nil {
 		return errors.New("无法生成安装链接。")
 	}
-	listener, err := net.Listen("tcp4", ip.String()+":0")
+	listener, err := listen("tcp4", ip.String()+":0")
 	if err != nil {
 		return errors.New("无法启动服务，请检查局域网权限和所选地址。")
 	}

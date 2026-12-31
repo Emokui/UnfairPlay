@@ -5,7 +5,9 @@ cd -- "${0:A:h}"
 TOOLS="${1:-}"
 source ./build-config.sh
 desk_swift_preflight
-DEST="$DESK_APP"
+zmodload zsh/system
+: >> "$PWD/build/package-dmg.lock"
+zsystem flock -t 0.1 "$PWD/build/package-dmg.lock" || { print -u2 '已有构建或打包任务正在运行。'; exit 1; }
 APP="$(mktemp -d "$PWD/build/desk-stage.XXXXXX")/UnfairPlay.app"
 export MACOSX_DEPLOYMENT_TARGET=14.0
 SIGNING_IDENTITY="${DESK_SIGNING_IDENTITY:--}"
@@ -22,10 +24,6 @@ else
   if [[ ! -x "$GO_TOOL" ]]; then GO_TOOL="$(command -v go)"; fi
   PROJECT_DIR="$PWD"
   (
-    cd Vendor/ipatool
-    CLANG_MODULE_CACHE_PATH="$PROJECT_DIR/build/clang-cache" GOCACHE="$PROJECT_DIR/build/go-cache" GOMODCACHE="$PROJECT_DIR/build/go-mod" "$GO_TOOL" build -trimpath -buildvcs=false -ldflags '-X github.com/majd/ipatool/v2/cmd.version=2.8.0-desk.10' -o "$PROJECT_DIR/build/ipatool" .
-  )
-  (
     cd Vendor/unfairplay
     CLANG_MODULE_CACHE_PATH="$PROJECT_DIR/build/clang-cache" GOCACHE="$PROJECT_DIR/build/go-cache" GOMODCACHE="$PROJECT_DIR/build/go-mod" "$GO_TOOL" build -trimpath -o "$PROJECT_DIR/build/modelcheck" ./cmd/modelcheck
     if [[ -z "$TOOLS" ]]; then
@@ -34,8 +32,8 @@ else
   )
   ENGINE="$PWD/build/unfairplay"
   if [[ -n "$TOOLS" ]]; then ENGINE="$TOOLS/unfairplay"; fi
-  cp build/modelcheck build/ipatool "$ENGINE" "$APP/Contents/Resources/Tools/"
-  for binary in "$APP/Contents/Resources/Tools/modelcheck" "$APP/Contents/Resources/Tools/ipatool" "$APP/Contents/Resources/Tools/unfairplay"; do
+  cp build/modelcheck "$ENGINE" "$APP/Contents/Resources/Tools/"
+  for binary in "$APP/Contents/Resources/Tools/modelcheck" "$APP/Contents/Resources/Tools/unfairplay"; do
     chmod 755 "$binary"
     codesign --force --sign "$SIGNING_IDENTITY" --identifier "local.unfairplay.${binary:t}" "$binary"
   done
@@ -56,6 +54,14 @@ if [[ ! -x "$GO_TOOL" ]]; then GO_TOOL="$(command -v go)"; fi
 LAN="$APP/Contents/Resources/Tools/lan-share"
 IOSSYNC="$APP/Contents/Resources/Tools/ios-sync"
 PROJECT_DIR="$PWD"
+# The desktop and login worker use a two-way commit protocol. Never reuse an older login worker.
+(
+  cd Vendor/ipatool
+  CLANG_MODULE_CACHE_PATH="$PROJECT_DIR/build/clang-cache" GOCACHE="$PROJECT_DIR/build/go-cache" GOMODCACHE="$PROJECT_DIR/build/go-mod" "$GO_TOOL" build -mod=readonly -trimpath -buildvcs=false -ldflags "-X github.com/majd/ipatool/v2/cmd.version=$DESK_IPATOOL_VERSION" -o "$PROJECT_DIR/build/ipatool" .
+)
+cp build/ipatool "$APP/Contents/Resources/Tools/ipatool"
+chmod 755 "$APP/Contents/Resources/Tools/ipatool"
+codesign --force --sign "$SIGNING_IDENTITY" --identifier local.unfairplay.ipatool "$APP/Contents/Resources/Tools/ipatool"
 (cd LANInstaller && CGO_ENABLED=0 GOCACHE="$PROJECT_DIR/build/go-cache" GOMODCACHE="$PROJECT_DIR/build/go-mod" "$GO_TOOL" build -mod=readonly -trimpath -buildvcs=false -o "$LAN" .)
 codesign --force --sign "$SIGNING_IDENTITY" --identifier local.unfairplay.lan-share "$LAN"
 (cd DeviceSync && CGO_ENABLED=0 GOCACHE="$PROJECT_DIR/build/go-cache" GOMODCACHE="$PROJECT_DIR/build/go-mod" "$GO_TOOL" build -mod=readonly -trimpath -buildvcs=false -o "$IOSSYNC" .)
@@ -70,15 +76,6 @@ codesign --force --sign "$SIGNING_IDENTITY" "$APP"
 chmod 644 "$APP/Contents/_CodeSignature/CodeResources"
 codesign --verify --deep --strict "$APP"
 "$APP/Contents/MacOS/UnfairPlayDesk" --self-check
-if [[ -e "$DEST" ]]; then
-  PREVIOUS="$(mktemp -d "$PWD/build/desk-previous.XXXXXX")/UnfairPlay.app"
-  mv "$DEST" "$PREVIOUS"
-fi
-if ! mv "$APP" "$DEST"; then
-  if [[ -n "${PREVIOUS:-}" ]]; then mv "$PREVIOUS" "$DEST"; fi
-  exit 1
-fi
-desk_bundle_manifest "$DEST" > "$DESK_MANIFEST.tmp"
-mv "$DESK_MANIFEST.tmp" "$DESK_MANIFEST"
-desk_verify_app "$DEST"
-print "已生成 ${DEST:A}"
+desk_publish_app "$APP"
+rmdir -- "${APP:h}"
+print "已生成 ${DESK_APP:A}"

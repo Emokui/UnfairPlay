@@ -2,10 +2,10 @@ package main
 
 import (
 	"archive/zip"
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,7 +14,6 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -22,12 +21,13 @@ import (
 )
 
 type IPAPackageSummary struct {
-	BundleID   string   `json:"bundle_id"`
-	AppName    string   `json:"app_name"`
-	Version    string   `json:"version"`
-	Selectors  []string `json:"selectors,omitempty"`
-	IsC1F2     bool     `json:"is_c1f2"`
-	SizeBytes  int64    `json:"size_bytes"`
+	BundleID  string   `json:"bundle_id"`
+	AppName   string   `json:"app_name"`
+	Version   string   `json:"version"`
+	Selectors []string `json:"selectors,omitempty"`
+	IsC1F2    bool     `json:"is_c1f2"`
+	IsA775    bool     `json:"is_a775"`
+	SizeBytes int64    `json:"size_bytes"`
 }
 
 type InstallOutcome struct {
@@ -221,13 +221,17 @@ func inspectOpenedIPA(pinned *pinnedLocalIPA) (IPAPackageSummary, error) {
 	}
 	if len(summary.Selectors) > 0 {
 		allC1F2 := true
+		allA775 := true
 		for _, sel := range summary.Selectors {
-			if sel != "e3cfae50:00000002" {
+			if sel != AirFairSelectorC1F2 {
 				allC1F2 = false
-				break
+			}
+			if sel != AirFairSelectorA775 {
+				allA775 = false
 			}
 		}
 		summary.IsC1F2 = allC1F2
+		summary.IsA775 = allA775
 	}
 	if err := pinned.verifyUnchanged(); err != nil {
 		return summary, err
@@ -276,16 +280,24 @@ func isBundleInstalled(lockdown *LockdownClient, bundleID string) (bool, error) 
 func translateInstallError(code, desc string, pkg IPAPackageSummary) error {
 	combined := strings.ToLower(code + " " + desc)
 	if strings.Contains(combined, "fairplay keybag") || strings.Contains(combined, "matching key") {
-		if !pkg.IsC1F2 && len(pkg.Selectors) > 0 {
-			return fmt.Errorf("设备 FairPlay Keybag 缺少此 IPA 的授权密钥 (%s)。此 IPA 尚未转换为 c1f2 永久签名格式，请先使用对应账户模型执行「转换为 c1f2 永久签名」并同步设备授权。\n原始信息：%s (%s)",
+		if pkg.IsA775 {
+			return fmt.Errorf("设备 FairPlay Keybag 尚未写入 i4 (a775) 授权密钥。请先选择「爱思 i4」执行「同步授权」（或勾选安装前同步），再安装此 IPA。\n原始信息：%s (%s)",
+				desc, code)
+		}
+		if pkg.IsC1F2 {
+			return fmt.Errorf("设备 FairPlay Keybag 尚未写入 3u (c1f2) 授权密钥。若 3u 服务不可用，建议切换为「爱思 i4 (a775)」重新转换同步并安装。\n原始信息：%s (%s)",
+				desc, code)
+		}
+		if len(pkg.Selectors) > 0 {
+			return fmt.Errorf("设备 FairPlay Keybag 缺少此 IPA 的授权密钥 (%s)。此 IPA 尚未转换为 a775 / c1f2 永久签名格式，请先使用对应账户模型转换永久签名并同步设备授权。\n原始信息：%s (%s)",
 				strings.Join(pkg.Selectors, ", "), desc, code)
 		}
-		return fmt.Errorf("设备 FairPlay Keybag 尚未写入 c1f2 授权密钥。请先执行「3u AirFair 授权同步」（或勾选安装前同步），再安装此 IPA。\n原始信息：%s (%s)",
+		return fmt.Errorf("设备 FairPlay Keybag 尚未写入匹配的授权密钥。请先执行 AirFair 授权同步（或勾选安装前同步），再安装此 IPA。\n原始信息：%s (%s)",
 			desc, code)
 	}
 	if strings.Contains(combined, "applicationverificationfailed") || strings.Contains(combined, "failed to verify code signature") {
 		if len(pkg.Selectors) == 0 {
-			return fmt.Errorf("设备拒绝安装：代码签名校验未通过。已解密（移除加密标记与 SINF）的分析版 IPA 需要开发者证书重新签名才能安装；若要免签永久安装，请使用未解密的原始加密 IPA 进行 c1f2 转换。\n原始信息：%s (%s)",
+			return fmt.Errorf("设备拒绝安装：代码签名校验未通过。已解密（移除加密标记与 SINF）的分析版 IPA 需要开发者证书重新签名才能安装；若要免签永久安装，请使用未解密的原始加密 IPA 进行 a775 / c1f2 永久签名转换。\n原始信息：%s (%s)",
 				desc, code)
 		}
 		return fmt.Errorf("设备应用签名验证失败：%s (%s)", desc, code)
@@ -294,173 +306,6 @@ func translateInstallError(code, desc string, pkg IPAPackageSummary) error {
 		return fmt.Errorf("设备安装失败 (%s)：%s", code, desc)
 	}
 	return fmt.Errorf("设备安装失败：%s", code)
-}
-
-var (
-	stagingJournalMu   sync.Mutex
-	stagingJournalPath string
-)
-
-func resolveStagingJournalPath() string {
-	stagingJournalMu.Lock()
-	override := stagingJournalPath
-	stagingJournalMu.Unlock()
-	if override != "" {
-		return override
-	}
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return ""
-	}
-	return filepath.Join(home, "Library", "Application Support", "UnfairPlayDesk", "pending-device-staging.json")
-}
-
-func loadStagingJournalLocked(journalFile string) map[string][]string {
-	entries := map[string][]string{}
-	if journalFile == "" {
-		return entries
-	}
-	info, err := os.Lstat(journalFile)
-	if err != nil || !info.Mode().IsRegular() {
-		return entries
-	}
-	raw, err := os.ReadFile(journalFile)
-	if err != nil || len(raw) == 0 {
-		return entries
-	}
-	_ = json.Unmarshal(raw, &entries)
-	if entries == nil {
-		entries = map[string][]string{}
-	}
-	return entries
-}
-
-func saveStagingJournalLocked(journalFile string, entries map[string][]string) {
-	if journalFile == "" {
-		return
-	}
-	dir := filepath.Dir(journalFile)
-	if dInfo, err := os.Lstat(dir); err == nil && dInfo.Mode()&os.ModeSymlink != 0 {
-		return
-	}
-	if len(entries) == 0 {
-		_ = os.Remove(journalFile)
-		return
-	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return
-	}
-	payload, err := json.Marshal(entries)
-	if err != nil {
-		return
-	}
-	tmp, err := os.CreateTemp(dir, ".pending-staging-*.json")
-	if err != nil {
-		return
-	}
-	tmpPath := tmp.Name()
-	_ = tmp.Chmod(0o600)
-	if _, err := tmp.Write(payload); err != nil {
-		tmp.Close()
-		_ = os.Remove(tmpPath)
-		return
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return
-	}
-	_ = os.Rename(tmpPath, journalFile)
-}
-
-func canonicalDeviceJournalKey(udid string) string {
-	return strings.ToLower(stripUDIDDashes(udid))
-}
-
-func recordPendingDeviceStaging(udid, remotePath string) {
-	key := canonicalDeviceJournalKey(udid)
-	if key == "" || !strings.HasPrefix(remotePath, "/PublicStaging/unfairplay-") {
-		return
-	}
-	stagingJournalMu.Lock()
-	defer stagingJournalMu.Unlock()
-	jPath := stagingJournalPath
-	if jPath == "" {
-		jPath = resolveStagingJournalPathLocked()
-	}
-	entries := loadStagingJournalLocked(jPath)
-	for _, existing := range entries[key] {
-		if existing == remotePath {
-			return
-		}
-	}
-	entries[key] = append(entries[key], remotePath)
-	saveStagingJournalLocked(jPath, entries)
-}
-
-func clearPendingDeviceStaging(udid, remotePath string) {
-	key := canonicalDeviceJournalKey(udid)
-	if key == "" || remotePath == "" {
-		return
-	}
-	stagingJournalMu.Lock()
-	defer stagingJournalMu.Unlock()
-	jPath := stagingJournalPath
-	if jPath == "" {
-		jPath = resolveStagingJournalPathLocked()
-	}
-	entries := loadStagingJournalLocked(jPath)
-	list := entries[key]
-	if len(list) == 0 {
-		return
-	}
-	var kept []string
-	for _, item := range list {
-		if item != remotePath {
-			kept = append(kept, item)
-		}
-	}
-	if len(kept) == 0 {
-		delete(entries, key)
-	} else {
-		entries[key] = kept
-	}
-	saveStagingJournalLocked(jPath, entries)
-}
-
-func resolveStagingJournalPathLocked() string {
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return ""
-	}
-	return filepath.Join(home, "Library", "Application Support", "UnfairPlayDesk", "pending-device-staging.json")
-}
-
-func sweepPendingDeviceStaging(afc *AFCClient, udid string) {
-	if afc == nil {
-		return
-	}
-	key := canonicalDeviceJournalKey(udid)
-	if key == "" {
-		return
-	}
-	stagingJournalMu.Lock()
-	jPath := stagingJournalPath
-	if jPath == "" {
-		jPath = resolveStagingJournalPathLocked()
-	}
-	entries := loadStagingJournalLocked(jPath)
-	pending := append([]string(nil), entries[key]...)
-	stagingJournalMu.Unlock()
-
-	for _, remotePath := range pending {
-		if !strings.HasPrefix(remotePath, "/PublicStaging/unfairplay-") {
-			clearPendingDeviceStaging(udid, remotePath)
-			continue
-		}
-		if err := afc.RemovePath(remotePath); err == nil {
-			clearPendingDeviceStaging(udid, remotePath)
-		}
-	}
 }
 
 func cleanupDeviceStagingFile(dev MuxDevice, lockdown *LockdownClient, udid, stagingPath string) bool {
@@ -509,8 +354,12 @@ func watchCancelConn(cancelCh <-chan struct{}, conn net.Conn) func() {
 	return func() { close(done) }
 }
 
-func installIPAToDevice(lockdown *LockdownClient, ipaPath string, withSync, skipIfInstalled bool, serverOverride string, cancelCh <-chan struct{}, emit progressFunc) (InstallOutcome, error) {
+func installIPAToDevice(ctx context.Context, lockdown *LockdownClient, ipaPath string, withSync, skipIfInstalled bool, providerName, serverOverride string, emit progressFunc) (InstallOutcome, error) {
 	var outcome InstallOutcome
+	cancelCh := ctx.Done()
+	if ctx.Err() != nil {
+		return outcome, errOperationCancelled
+	}
 	started := time.Now()
 	pinned, err := openPinnedLocalIPA(ipaPath)
 	if err != nil {
@@ -530,12 +379,33 @@ func installIPAToDevice(lockdown *LockdownClient, ipaPath string, withSync, skip
 
 	var syncOutcome *AirFairSyncOutcome
 	if withSync {
+		effectiveProvider := strings.TrimSpace(providerName)
+		if effectiveProvider == "" {
+			if pkg.IsC1F2 {
+				effectiveProvider = AirFairProvider3U
+			} else {
+				effectiveProvider = AirFairProviderI4
+			}
+		} else {
+			spec, pErr := resolveAirFairProvider(effectiveProvider)
+			if pErr != nil {
+				return outcome, pErr
+			}
+			if strings.TrimSpace(serverOverride) == "" {
+				if spec.ID == AirFairProviderI4 && pkg.IsC1F2 {
+					return outcome, errors.New("当前选择的是 i4 授权通道 (a775)，但待安装 IPA 为 3u c1f2 格式 (e3cfae50:00000002)。请先将 IPA 转换为 a775 格式，或切换为 3u 通道。")
+				}
+				if spec.ID == AirFairProvider3U && pkg.IsA775 {
+					return outcome, errors.New("当前选择的是 3u 授权通道 (c1f2)，但待安装 IPA 为 i4 a775 格式 (a775eea7:00000005)。请先将 IPA 转换为 c1f2 格式，或切换为 i4 通道。")
+				}
+			}
+		}
 		select {
 		case <-cancelCh:
 			return outcome, errOperationCancelled
 		default:
 		}
-		synced, syncErr := runAirFairSync(lockdown, serverOverride, emit)
+		synced, syncErr := runAirFairSync(ctx, lockdown, effectiveProvider, serverOverride, emit)
 		if syncErr != nil {
 			return outcome, syncErr
 		}
@@ -564,12 +434,27 @@ func installIPAToDevice(lockdown *LockdownClient, ipaPath string, withSync, skip
 		return outcome, err
 	}
 
-	emit("stage", fmt.Sprintf("正在准备传输 %s 到 %s", pkg.AppName, devName), 0, 0)
+	if ctx.Err() != nil {
+		return outcome, errOperationCancelled
+	}
+	lease, err := claimStaging(udid)
+	if err != nil {
+		return outcome, fmt.Errorf("设备正在安装或无法锁定暂存目录：%w", err)
+	}
+	defer lease.Close()
+	emit("stage", fmt.Sprintf("正在准备传输 %s 到设备", pkg.AppName), 0, 0)
 	afc, err := startAFC(lockdown)
 	if err != nil {
 		return outcome, err
 	}
-	sweepPendingDeviceStaging(afc, udid)
+	if ctx.Err() != nil {
+		afc.Close()
+		return outcome, errOperationCancelled
+	}
+	if err := sweepClaimedStaging(afc, udid); err != nil {
+		afc.Close()
+		return outcome, fmt.Errorf("无法核对历史设备暂存记录，已停止上传：%w", err)
+	}
 	if err := afc.MakeDir("/PublicStaging"); err != nil {
 		afc.Close()
 		return outcome, err
@@ -577,7 +462,10 @@ func installIPAToDevice(lockdown *LockdownClient, ipaPath string, withSync, skip
 	var token [6]byte
 	_, _ = rand.Read(token[:])
 	stagingPath := "/PublicStaging/unfairplay-" + hex.EncodeToString(token[:]) + ".ipa"
-	recordPendingDeviceStaging(udid, stagingPath)
+	if err := recordPendingDeviceStaging(udid, stagingPath); err != nil {
+		afc.Close()
+		return outcome, fmt.Errorf("无法登记设备暂存文件，已停止上传：%w", err)
+	}
 
 	installSucceeded := false
 	cleanupAttempted := false

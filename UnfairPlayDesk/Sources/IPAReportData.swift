@@ -41,8 +41,12 @@ struct IPASavedReport: Identifiable {
     let document: IPADecryptionReport
     var id: URL { url }
 
-    static func find(for file: URL, root: URL) throws -> Self {
-        let digest = try sha256Hex(of: file)
+    static let changed = DeskError("文件已变化或暂不可用，请核对后重新选择。")
+
+    static func find(for file: URL, root: URL, expected: Core.FileStamp? = nil) throws -> Self {
+        guard let pin = expected ?? IPAFileFact.read(file).stamp,
+              pin.matchesIPA(IPAFileFact.read(file).stamp) else { throw changed }
+        let digest = try sha256Hex(of: file, expected: pin)
         let targetStandardized = file.standardizedFileURL
         let targetCanonical = Core.canonicalSystemPath(file.resolvingSymlinksInPath().standardizedFileURL.path)
         let directory = root.appendingPathComponent("Reports")
@@ -52,6 +56,7 @@ struct IPASavedReport: Identifiable {
         var newestByDigestOnly: (report: Self, date: Date, isOutput: Bool)?
         var hadDigestMismatchAtSamePath = false
         while let url = enumerator?.nextObject() as? URL {
+            try Task.checkCancellation()
             guard url.pathExtension == "json",
                   let values = try? url.resourceValues(forKeys: Set(keys)),
                   values.isRegularFile == true,
@@ -82,11 +87,15 @@ struct IPASavedReport: Identifiable {
                 }
             }
         }
+        try Task.checkCancellation()
+        guard pin.matchesIPA(IPAFileFact.read(file).stamp) else { throw changed }
         if let newest { return newest.report }
+        // Only records with neither path in conflict qualify for this fallback.
+        // A stale report for an earlier occupant cannot veto an independent match.
+        if let newestByDigestOnly { return newestByDigestOnly.report }
         if hadDigestMismatchAtSamePath {
             throw DeskError("尚未找到与当前 IPA 内容匹配的解密报告。文件可能已被替换，重新解密并保存后可在此查看。")
         }
-        if let newestByDigestOnly { return newestByDigestOnly.report }
         throw DeskError("尚未找到这个 IPA 的解密报告。使用本软件解密并保存后可在此查看。")
     }
 
@@ -103,17 +112,21 @@ struct IPASavedReport: Identifiable {
         return Core.canonicalSystemPath(candidate.resolvingSymlinksInPath().standardizedFileURL.path) == canonical
     }
 
-    private static func sha256Hex(of url: URL) throws -> String {
-        let resolved = url.resolvingSymlinksInPath()
-        let fd = open(resolved.path, O_RDONLY | O_NONBLOCK)
+    private static func sha256Hex(of url: URL, expected: Core.FileStamp) throws -> String {
+        let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else {
             throw DeskError("所选 IPA 文件不存在或无法读取，无法核对解密报告。")
         }
         defer { close(fd) }
-        var info = stat()
-        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
-            throw DeskError("所选 IPA 文件不存在或不是普通文件，无法核对解密报告。")
+        func checkIdentity() throws {
+            var info = stat()
+            guard fstat(fd, &info) == 0, info.st_dev == expected.device, info.st_ino == expected.inode,
+                  info.st_mode == expected.mode, info.st_size == expected.size,
+                  info.st_mtimespec.tv_sec == expected.modifiedSeconds,
+                  info.st_mtimespec.tv_nsec == expected.modifiedNanos,
+                  expected.matchesIPA(IPAFileFact.read(url).stamp) else { throw changed }
         }
+        try checkIdentity()
         let flags = fcntl(fd, F_GETFL)
         if flags >= 0 { _ = fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) }
         var hasher = SHA256()
@@ -121,6 +134,7 @@ struct IPASavedReport: Identifiable {
         let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
         defer { buffer.deallocate() }
         while true {
+            try Task.checkCancellation()
             let count = read(fd, buffer, bufferSize)
             if count > 0 {
                 hasher.update(bufferPointer: UnsafeRawBufferPointer(start: buffer, count: count))
@@ -130,6 +144,7 @@ struct IPASavedReport: Identifiable {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
         }
+        try checkIdentity()
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 }
